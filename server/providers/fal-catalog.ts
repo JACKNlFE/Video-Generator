@@ -93,6 +93,25 @@ export const FAL_MODELS: FalModelRecord[] = [
   },
 ];
 
+/** The text-to-video endpoints the editor may send. Labels come from each record's family. */
+export const TEXT_TO_VIDEO_ENDPOINT_IDS = [
+  "fal-ai/veo3.1",
+  "bytedance/seedance-2.5/text-to-video",
+  "fal-ai/kling-video/v3/pro/text-to-video",
+] as const;
+
+export function textToVideoChoices(): Array<{ label: string; endpointId: string; priceUsd: null }> {
+  return TEXT_TO_VIDEO_ENDPOINT_IDS.map((endpointId) => {
+    const model = FAL_MODELS.find((item) => item.endpointId === endpointId && item.kind === "video" && item.modes.includes("text-to-video"));
+    if (!model) throw new Error(`Catalog is missing text-to-video endpoint ${endpointId}.`);
+    return { label: model.family, endpointId: model.endpointId, priceUsd: model.priceUsd };
+  });
+}
+
+export function findTextToVideo(endpointId: string): { label: string; endpointId: string; priceUsd: null } | null {
+  return textToVideoChoices().find((choice) => choice.endpointId === endpointId) ?? null;
+}
+
 export type GenerationMode = "budget" | "balanced" | "premium";
 
 export function selectFalModel(input: { mode: GenerationMode; kind: "image" | "video"; imageToVideo: boolean; hasMusic: boolean }): FalModelRecord | null {

@@ -7,6 +7,7 @@ describe("owner security helpers", () => {
     expect(authorized("secret", "Bearer secret", "POST")).toBe(true);
     expect(authorized("secret", "Bearer wrong", "POST")).toBe(false);
     expect(authorized("secret", undefined, "GET")).toBe(true);
+    expect(editorPageWrite("/generations")).toBe(true);
     expect(editorPageWrite("/agent/turns")).toBe(true);
     expect(editorPageWrite("/editor/tools")).toBe(true);
     expect(editorPageWrite("/media/upload")).toBe(true);

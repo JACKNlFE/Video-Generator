@@ -6,15 +6,15 @@ import { aspectRatios, MAX_MS, type Project } from "../../src/editor/schema";
 import { edit, fail, type EditorStore, type ToolError, type ToolResult } from "../../src/editor/store";
 import type { AppConfig } from "../config";
 import { applyWebhook, createJob, type JobRecord, type PersistDatabase } from "../persist.mjs";
+import { findTextToVideo } from "../providers/fal-catalog";
 import { MEDIA_EXTENSIONS } from "./ffmpeg";
+import { submitFalGeneration } from "./generate";
 
 export const QUEUE_TEXT_TO_VIDEO = "queueTextToVideo";
 
-export const MISSING_VIDEO_MODEL_MESSAGE = "Set the Railway variable FAL_VIDEO_MODEL before a clip can generate. No video was made.";
+export const CHOOSE_MODEL_MESSAGE = "Choose Google Veo, Seedance, or Kling. No video was made.";
 
-export const QUEUE_TEXT_TO_VIDEO_DESCRIPTION = "Queue a Fal text-to-video job for this project. Arguments are prompt, durationMs, and aspectRatio. durationMs is milliseconds; a number from 1 to 180 is read as seconds. Do not send a model id or a price. The server uses the Railway variable FAL_VIDEO_MODEL.";
-
-export const CREATE_SYSTEM = "The user is asking for a new video and does not need to upload a file. Plan the clip, then call queueTextToVideo with prompt, durationMs, and aspectRatio. Use 9:16 when they ask for a vertical video. Do not tell the user to upload a video first. Do not invent a Fal model id or a price. Never claim a video was made unless the tool result says the job completed and the clip is on the timeline.";
+export const USE_GENERATION_MESSAGE = "Describe the video in Video generation and choose Google Veo, Seedance, or Kling. No video was made.";
 
 type AspectRatio = (typeof aspectRatios)[number];
 
@@ -78,7 +78,8 @@ export function jobStateMessage(status: string, placed: boolean): string {
   return `The text-to-video job is ${status}. No video was made.`;
 }
 
-export function assistantReply(input: { userText: string; modelText: string; falVideoModel: string | null; tool: ToolResult | null }): string {
+export function assistantReply(input: { userText: string; modelText: string; tool: ToolResult | null }): string {
+  if (asksForNewVideo(input.userText) && !input.tool) return USE_GENERATION_MESSAGE;
   if (input.tool?.tool === QUEUE_TEXT_TO_VIDEO) {
     if (input.tool.ok) {
       const message = (input.tool.output as { message?: unknown }).message;
@@ -87,7 +88,6 @@ export function assistantReply(input: { userText: string; modelText: string; fal
       return input.tool.error.message;
     }
   }
-  if (asksForNewVideo(input.userText) && !input.falVideoModel) return MISSING_VIDEO_MODEL_MESSAGE;
   return input.modelText;
 }
 
@@ -123,21 +123,40 @@ export async function queueTextToVideo(input: {
   prompt: string;
   durationMs: number;
   aspectRatio: AspectRatio;
+  endpointId: string;
+  /** Catalog prices are null. Tests pass an explicit estimate so a fake client can run. The page does not. */
+  estimateMicros?: number | null;
   now: string;
   falClient?: FalQueueClient | null;
   fetchImpl?: typeof fetch;
 }): Promise<ToolResult> {
-  if (!input.config.falVideoModel) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", MISSING_VIDEO_MODEL_MESSAGE);
-  const client = input.falClient ?? (input.config.falKey ? falQueueClient(input.config.falKey) : null);
-  if (!client) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "FAL_KEY is not set. No video was made.");
-  const endpointId = input.config.falVideoModel;
-  let submitted: { request_id: string; media?: FalMedia };
+  const selected = findTextToVideo(input.endpointId);
+  if (!selected) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", CHOOSE_MODEL_MESSAGE, { reason: "unknown_model" });
+  const endpointId = selected.endpointId;
+  const estimateMicros = input.estimateMicros !== undefined ? input.estimateMicros : selected.priceUsd;
+  let submitted: { request_id: string; media?: FalMedia } | undefined;
+  let gated: Awaited<ReturnType<typeof submitFalGeneration>>;
   try {
-    submitted = await client.submit(endpointId, { prompt: input.prompt });
+    gated = await submitFalGeneration(input.config, {
+      endpointId,
+      prompt: input.prompt,
+      projectId: input.projectId,
+      estimateMicros,
+    }, async (id, body) => {
+      const client = input.falClient ?? (input.config.falKey ? falQueueClient(input.config.falKey) : null);
+      if (!client) throw new Error("missing fal client");
+      const result = await client.submit(id, body);
+      submitted = result;
+      return { request_id: result.request_id };
+    });
   } catch {
-    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.");
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.", { reason: "submit_failed" });
   }
-  if (!submitted.request_id) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.");
+  if (!gated.ok) {
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", `${gated.message} No video was made.`, { reason: gated.code });
+  }
+  const ready = submitted;
+  if (!ready?.request_id) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.", { reason: "submit_failed" });
 
   const framed = applyFrame(input.store, input.projectId, input.expectedVersion, input.aspectRatio);
   let version = framed.ok ? framed.version : input.expectedVersion;
@@ -159,7 +178,7 @@ export async function queueTextToVideo(input: {
     now: input.now,
     kind: "video.generate",
     projectId: input.projectId,
-    providerRequestId: submitted.request_id,
+    providerRequestId: ready.request_id,
     payload: {
       prompt: input.prompt,
       durationMs: input.durationMs,
@@ -170,7 +189,7 @@ export async function queueTextToVideo(input: {
   });
   if (!created.ok) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not stored. No video was made.");
 
-  const loaded = await loadMedia(submitted.media, input.fetchImpl ?? fetch);
+  const loaded = await loadMedia(ready.media, input.fetchImpl ?? fetch);
   if (!loaded) {
     const suffix = framed.ok ? "" : ` ${framed.error.message}`;
     return okResult(input.projectId, version, created.job.id, created.job.status, `${jobStateMessage(created.job.status, false)}${suffix}`, null);
@@ -188,8 +207,8 @@ export async function queueTextToVideo(input: {
 
   const completed = applyWebhook(input.db, {
     provider: "fal",
-    deliveryId: `submit:${submitted.request_id}`,
-    providerRequestId: submitted.request_id,
+    deliveryId: `submit:${ready.request_id}`,
+    providerRequestId: ready.request_id,
     now: input.now,
     outcome: "completed",
     result: { fileName: placed.fileName },

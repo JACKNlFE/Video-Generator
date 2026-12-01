@@ -95,6 +95,12 @@ describe("provider registry", () => {
       fal: async () => ({ ok: false, httpStatus: 401, modelMissing: false }),
     });
     expect(platform.select("image")).toMatchObject({ ok: false, code: "no_model" });
+    expect(platform.select("video")).toMatchObject({ ok: false, code: "no_model" });
+    expect(platform.select("video", "requested", "fal-ai/veo3.1")).toMatchObject({ ok: true, modelId: "fal-ai/veo3.1", providerId: "fal" });
+    expect(platform.select("video", "requested", "bytedance/seedance-2.5/text-to-video")).toMatchObject({ ok: true, modelId: "bytedance/seedance-2.5/text-to-video" });
+    expect(platform.select("video", "requested", "fal-ai/kling-video/v3/pro/text-to-video")).toMatchObject({ ok: true, modelId: "fal-ai/kling-video/v3/pro/text-to-video" });
+    expect(platform.select("video", "requested", "owner-selected-video-model")).toMatchObject({ ok: false, code: "no_model" });
+    expect(platform.select("video", "requested", "fal-ai/kling-video/v3/pro/image-to-video")).toMatchObject({ ok: false, code: "no_model" });
     const reports = await platform.health(true);
     expect(reports.find((report) => report.kind === "image")?.status).toBe("connection failed");
     expect(reports.find((report) => report.kind === "video")?.status).toBe("connection failed");

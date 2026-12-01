@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { AppConfig } from "./config";
 import { missingR2Names, r2Ready } from "./config";
 import { findPrice } from "./providers/documented";
+import { findTextToVideo } from "./providers/fal-catalog";
 import { classifyProbe, reportFor } from "./providers/classify";
 import {
   probeAnthropic,
@@ -34,7 +35,7 @@ export type Platform = {
   db: PersistDatabase;
   providers: Provider[];
   health(verify: boolean): Promise<HealthReport[]>;
-  select(kind: ProviderKind, role?: string): Selection;
+  select(kind: ProviderKind, role?: string, requestedModelId?: string | null): Selection;
 };
 
 export function createPlatform(config: AppConfig, db: PersistDatabase, probes: Probes = {}): Platform {
@@ -60,8 +61,8 @@ export function createPlatform(config: AppConfig, db: PersistDatabase, probes: P
       reports = next;
       return reports;
     },
-    select(kind, role = "default") {
-      return selectProvider(config, providers, reports, kind, role);
+    select(kind, role = "default", requestedModelId?: string | null) {
+      return selectProvider(config, providers, reports, kind, role, requestedModelId);
     },
   };
   return platform;
@@ -362,10 +363,10 @@ function roleCapability(kind: ProviderKind, providerId: string, id: string, labe
   };
 }
 
-function selectProvider(config: AppConfig, providers: Provider[], reports: HealthReport[], kind: ProviderKind, role: string): Selection {
+function selectProvider(config: AppConfig, providers: Provider[], reports: HealthReport[], kind: ProviderKind, role: string, requestedModelId?: string | null): Selection {
   if (kind === "llm") return selectLlm(config, reports, role);
   if (kind === "transcription") return selectTranscription(config, reports);
-  if (kind === "image" || kind === "video") return selectFal(config, reports, kind);
+  if (kind === "image" || kind === "video") return selectFal(config, reports, kind, requestedModelId);
   if (kind === "storage") return selectStorage(config, reports);
   if (kind === "jobs") return chosen("jobs", "sqlite", role, null, false, true, verified(reports, "sqlite"));
   if (kind === "database") return chosen("database", "sqlite-database", role, null, false, true, verified(reports, "sqlite-database"));
@@ -408,8 +409,13 @@ function selectTranscription(config: AppConfig, reports: HealthReport[]): Select
   return { ok: false, code: "not_configured", message: "No transcription provider is configured." };
 }
 
-function selectFal(config: AppConfig, reports: HealthReport[], kind: "image" | "video"): Selection {
+function selectFal(config: AppConfig, reports: HealthReport[], kind: "image" | "video", requestedModelId?: string | null): Selection {
   if (!config.falKey) return { ok: false, code: "not_configured", message: "FAL_KEY is not set." };
+  if (kind === "video" && requestedModelId) {
+    const selected = findTextToVideo(requestedModelId);
+    if (!selected) return { ok: false, code: "no_model", message: "That video endpoint is not a listed text-to-video model." };
+    return walkModels(kind, "fal", "requested", [selected.endpointId], unavailable(reports, "fal"), verified(reports, "fal"));
+  }
   const modelId = kind === "image" ? config.falImageModel : config.falVideoModel;
   return walkModels(kind, "fal", "default", modelId ? [modelId] : [], unavailable(reports, "fal"), verified(reports, "fal"));
 }
