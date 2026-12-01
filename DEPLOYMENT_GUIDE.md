@@ -84,7 +84,7 @@ Set these before the URL is something other people can use, and before any paid 
 
 Use a long random string for `APP_AUTH_TOKEN` and for `MEDIA_SIGNING_SECRET`. Amounts look like `10.00`. Empty means that limit is off. Set the budgets before you add a paid key.
 
-`APP_AUTH_TOKEN` locks `POST`, `PUT`, and `DELETE`. `GET /health` stays open. The editor page does not send the token. With the token set, the page can still open, and timeline saves stay in that browser tab instead of on the server. Do not paste the token into the page. Leave `APP_AUTH_TOKEN` empty only if you accept that anyone who can open the URL can change the API.
+The editor page does not send `APP_AUTH_TOKEN`. Ask, editor tools, and uploads are accepted without that header. Other `POST`, `PUT`, and `DELETE` routes still require `Authorization: Bearer` plus the token. `GET /health` stays open. Do not paste the token into the page. Set the Railway variable `FAL_VIDEO_MODEL` before a plain-language request can generate a clip. Leave it empty until you choose an endpoint id. No price is stored for that endpoint.
 
 Optional keys, one at a time, from `.env.example`:
 

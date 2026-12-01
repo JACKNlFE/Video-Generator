@@ -27,13 +27,21 @@ export type AnthropicMessagesClient = {
   };
 };
 
-const HIDDEN_FROM_MODEL = new Set(["attachTranscript", "storeAudioAnalysis", "completeRender", "separateVocals"]);
+const DEFAULT_SYSTEM = "Call tools to edit the project. Never invent spoken words or lyrics. If a transcript is missing, say so.";
+
+const HIDDEN_FROM_MODEL = new Set(["attachTranscript", "storeAudioAnalysis", "completeRender", "separateVocals", "generateVideo", "generateImage"]);
+
+export type ServerTool = {
+  name: string;
+  description: string;
+  run(input: Record<string, unknown>, projectId: string, expectedVersion: number): Promise<ToolResult>;
+};
 
 export function agentToolNames(): string[] {
   return listSupportedTools().filter((name) => !HIDDEN_FROM_MODEL.has(name));
 }
 
-export function modelFromAnthropicClient(client: AnthropicMessagesClient, modelId: string, options?: { liveAfterResponse?: boolean }): AgentModel {
+export function modelFromAnthropicClient(client: AnthropicMessagesClient, modelId: string, options?: { liveAfterResponse?: boolean; system?: string; toolDescriptions?: Record<string, string> }): AgentModel {
   const model: AgentModel = {
     liveVerified: false,
     provider: "anthropic",
@@ -41,10 +49,10 @@ export function modelFromAnthropicClient(client: AnthropicMessagesClient, modelI
       const response = await client.messages.create({
         model: modelId,
         max_tokens: 800,
-        system: "Call tools to edit the project. Never invent spoken words or lyrics. If a transcript is missing, say so.",
+        system: options?.system ?? DEFAULT_SYSTEM,
         tools: tools.map((name) => ({
           name,
-          description: `Editor tool ${name}. The server sets projectId and expectedVersion.`,
+          description: options?.toolDescriptions?.[name] ?? `Editor tool ${name}. The server sets projectId and expectedVersion.`,
           input_schema: { type: "object" as const, additionalProperties: true },
         })),
         messages: [{ role: "user", content: userText }],
@@ -76,8 +84,11 @@ export async function runAgentTurn(input: {
   maxIterations: number;
   cancelled?: () => boolean;
   beforeIteration?: (iteration: number) => { ok: true } | { ok: false; reason: string };
+  serverTools?: readonly ServerTool[];
 }): Promise<{ provider: string; liveVerified: boolean; text: string; results: ToolResult[]; stopped: string }> {
   const results: ToolResult[] = [];
+  const serverTools = input.serverTools ?? [];
+  const toolNames = [...agentToolNames(), ...serverTools.map((tool) => tool.name)];
   let text = "";
   for (let iteration = 0; iteration < input.maxIterations; iteration += 1) {
     if (input.cancelled?.()) return { provider: input.model.provider, liveVerified: input.model.liveVerified, text, results, stopped: "cancelled" };
@@ -86,15 +97,15 @@ export async function runAgentTurn(input: {
     const inspected = executeTool(input.store, "inspectProject", { projectId: input.projectId });
     if (!inspected.ok) return { provider: input.model.provider, liveVerified: input.model.liveVerified, text, results, stopped: "missing-project" };
     const version = (inspected.output as { project: { version: number } }).project.version;
-    const turn = await input.model.complete({ userText: input.userText, projectVersion: version, tools: agentToolNames() });
+    const turn = await input.model.complete({ userText: input.userText, projectVersion: version, tools: toolNames });
     text = turn.text;
     if (turn.toolCalls.length > 1) {
-      const batch = applyBatch(input.store, turn.toolCalls, version, input.projectId);
+      const batch = await applyBatch(input.store, turn.toolCalls, version, input.projectId, serverTools);
       results.push(...batch.results);
       if (!batch.ok) return { provider: input.model.provider, liveVerified: input.model.liveVerified, text, results, stopped: "tool-error" };
     } else {
       for (const call of turn.toolCalls) {
-        const result = executeTool(input.store, call.name, { ...call.input, projectId: input.projectId, expectedVersion: version });
+        const result = await runCall(input.store, call, version, input.projectId, serverTools);
         results.push(result);
         if (!result.ok) return { provider: input.model.provider, liveVerified: input.model.liveVerified, text, results, stopped: "tool-error" };
       }
@@ -104,13 +115,19 @@ export async function runAgentTurn(input: {
   return { provider: input.model.provider, liveVerified: input.model.liveVerified, text, results, stopped: "iteration-limit" };
 }
 
-function applyBatch(store: EditorStore, calls: AgentToolCall[], version: number, projectId: string): { ok: boolean; results: ToolResult[] } {
+async function runCall(store: EditorStore, call: AgentToolCall, version: number, projectId: string, serverTools: readonly ServerTool[]): Promise<ToolResult> {
+  const server = serverTools.find((tool) => tool.name === call.name);
+  if (server) return server.run(call.input, projectId, version);
+  return executeTool(store, call.name, { ...call.input, projectId, expectedVersion: version });
+}
+
+async function applyBatch(store: EditorStore, calls: AgentToolCall[], version: number, projectId: string, serverTools: readonly ServerTool[]): Promise<{ ok: boolean; results: ToolResult[] }> {
   const checkpoint = executeTool(store, "createCheckpoint", { projectId, expectedVersion: version, label: "Before batch" });
   if (!checkpoint.ok) return { ok: false, results: [checkpoint] };
   const results: ToolResult[] = [];
   let current = version;
   for (const call of calls) {
-    const result = executeTool(store, call.name, { ...call.input, projectId, expectedVersion: current });
+    const result = await runCall(store, call, current, projectId, serverTools);
     results.push(result);
     if (!result.ok) {
       const restored = executeTool(store, "restoreCheckpoint", {
@@ -126,8 +143,8 @@ function applyBatch(store: EditorStore, calls: AgentToolCall[], version: number,
   return { ok: true, results };
 }
 
-export async function anthropicPlanner(apiKey: string, modelId: string): Promise<AgentModel> {
+export async function anthropicPlanner(apiKey: string, modelId: string, options?: { system?: string; toolDescriptions?: Record<string, string> }): Promise<AgentModel> {
   const { default: Anthropic } = await import("@anthropic-ai/sdk");
   const client = new Anthropic({ apiKey, maxRetries: 0, timeout: 30_000 });
-  return modelFromAnthropicClient(client as unknown as AnthropicMessagesClient, modelId, { liveAfterResponse: true });
+  return modelFromAnthropicClient(client as unknown as AnthropicMessagesClient, modelId, { liveAfterResponse: true, system: options?.system, toolDescriptions: options?.toolDescriptions });
 }

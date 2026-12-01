@@ -211,7 +211,7 @@ export const generationRequestSchema = z
     kind: z.enum(["image", "video"]),
     endpointId: z.string().min(1).max(160),
     prompt: z.string().min(1).max(2000),
-    status: z.enum(["queued", "submitted", "failed"]),
+    status: z.enum(["queued", "submitted", "completed", "failed"]),
     liveVerified: z.boolean(),
     fileName: z.string().min(1).max(240).nullable(),
   })

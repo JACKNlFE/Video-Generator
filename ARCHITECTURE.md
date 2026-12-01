@@ -2,7 +2,7 @@
 
 The browser editor and the API share one project document shape, defined in `src/editor/schema.ts`. Phase 1 commands still go through `executeTool`. Newer caption, effect, transform, subtitle, analysis, and render commands use that same function and the same undo stack.
 
-When `npm run server` is running, Vite proxies `/api` to `127.0.0.1:8787` and the page creates its project there. If the API is down, the page keeps a tab-local copy and says so. There is no second timeline format. If `APP_AUTH_TOKEN` is set, changes require that bearer token. GET health stays open. Media file names can be signed with `MEDIA_SIGNING_SECRET`; unsigned download is not turned on.
+When `npm run server` is running, Vite proxies `/api` to `127.0.0.1:8787` and the page creates its project there. If the API is down, the page keeps a tab-local copy and says so. There is no second timeline format. The editor page does not send `APP_AUTH_TOKEN`. Ask (`/agent/turns`), editor tools, and uploads are accepted without that header. Other changes still require the bearer token when `APP_AUTH_TOKEN` is set. GET health stays open. Media file names can be signed with `MEDIA_SIGNING_SECRET`; unsigned download is not turned on.
 
 ## Processes
 
@@ -22,6 +22,6 @@ When `npm run server` is running, Vite proxies `/api` to `127.0.0.1:8787` and th
 
 ## Assistant
 
-`POST /agent/turns` calls the official Anthropic SDK (`client.messages.create`) with the execution model chosen by the provider registry, then `executeTool` on that same project. If `ANTHROPIC_API_KEY` is missing, the response is `configured: false` and the page says the assistant is not configured. It does not invent a reply. The SDK path is unverified live: tests pass a fake client and do not call Anthropic.
+`POST /agent/turns` calls the official Anthropic SDK (`client.messages.create`), then runs tools on that same project. A request to make a video uses the creative model (`ANTHROPIC_CREATIVE_MODEL`, default `claude-fable-5-2`). An edit uses the execution model. The creative turn calls `queueTextToVideo`, which submits `{ prompt }` to the Fal queue endpoint named by `FAL_VIDEO_MODEL`. That variable stays empty until the owner sets it. If it is empty, the Ask reply names `FAL_VIDEO_MODEL` and does not claim a video was made. When the provider returns media, the file is saved and a clip is added to the timeline. If `ANTHROPIC_API_KEY` is missing, the response is `configured: false`. Tests pass a fake Anthropic client and a fake Fal client. They do not call either provider.
 
 `attachTranscript`, `storeAudioAnalysis`, and `completeRender` are server tools. They are hidden from the model so it cannot invent a transcript or mark a render finished.

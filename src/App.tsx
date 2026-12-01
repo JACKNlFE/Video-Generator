@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { assistantNoteFrom } from "./editor/assistantNote";
 import { browserEditor, ensureProject, rememberProject } from "./editor/browserEditor";
 import { executeTool } from "./editor/registry";
 import type { ProjectView, TimelineView } from "./editor/schema";
@@ -223,7 +224,7 @@ export function App() {
         <div>
           <h1>Video Generator</h1>
           <p>
-            Manual timeline editor. When the API is running, this page and the assistant share that project. Without the API, edits stay in this browser tab.
+            Manual timeline editor. Ask for a new video in plain language, with no upload, or edit a clip you already have. When the API is running, this page and the assistant share one project. Without the API, edits stay in this browser tab.
           </p>
         </div>
         <form className="history" onSubmit={(event) => {
@@ -240,20 +241,16 @@ export function App() {
               return;
             }
             const body = await response.json() as { configured?: boolean; liveVerified?: boolean; text?: string };
-            if (body.configured === false) {
-              setAssistantNote("The assistant is not configured.");
-              return;
-            }
-            setAssistantNote(body.liveVerified ? (body.text || "Claude updated the project.") : "The assistant is SDK-backed and has not been live-verified.");
+            setAssistantNote(assistantNoteFrom(body));
             if (apiMode) await refresh(project.id);
           }).catch(() => setAssistantNote("The API is not running. The manual editor on this page still works."));
         }}>
           <label>
             Assistant
-            <input value={assistantText} onChange={(event) => setAssistantText(event.target.value)} placeholder="Select a clip, then ask for a glow" data-testid="assistant-text" />
+            <input value={assistantText} onChange={(event) => setAssistantText(event.target.value)} placeholder="Make a 10 second vertical video, or ask for an edit" data-testid="assistant-text" />
           </label>
           <button type="submit">Ask</button>
-          {assistantNote ? <p className="hint">{assistantNote}</p> : null}
+          {assistantNote ? <p className="hint" data-testid="assistant-note">{assistantNote}</p> : null}
           <button type="button" onClick={() => {
             void fetch("/api/health").then(async (response) => {
               if (!response.ok) {
