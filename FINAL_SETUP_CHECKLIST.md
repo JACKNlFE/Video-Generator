@@ -45,7 +45,7 @@ Restart `npm run server` after you change `.env`.
 
 On your computer, leave `HOST` as `127.0.0.1`. `npm run dev` and `npm run server` stay on `127.0.0.1`. `GET` health stays open. The editor page does not send `APP_AUTH_TOKEN`. Ask, editor tools, and uploads work without it. Other changes require `Authorization: Bearer` plus `APP_AUTH_TOKEN` when that value is set.
 
-On Railway, leave `HOST` and `PORT` empty. Railway sets `PORT`. The process binds `0.0.0.0` so Railway can reach it, including when `HOST=127.0.0.1` was copied in by mistake. The editor page does not send `APP_AUTH_TOKEN`. Choose the video model in Video generation. An empty `FAL_VIDEO_MODEL` does not block that request. Fal prices are unset, so generation refuses without an estimate.
+On Railway, leave `HOST` and `PORT` empty. Railway sets `PORT`. The process binds `0.0.0.0` so Railway can reach it, including when `HOST=127.0.0.1` was copied in by mistake. The editor page does not send `APP_AUTH_TOKEN`. Choose the video model in Video generation. An empty `FAL_VIDEO_MODEL` does not block that request. Fal prices are unset. Generate still submits when `FAL_KEY` is set. The click reserves the remaining room under the tightest budget that is set, and is refused when a set cap has no room left. Empty budget variables stay off.
 
 ## 5. Optional services
 

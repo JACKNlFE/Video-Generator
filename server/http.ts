@@ -258,7 +258,7 @@ async function postGeneration(platform: Platform, request: IncomingMessage, resp
   });
   if (!result.ok) {
     const reason = typeof result.error.details?.reason === "string" ? result.error.details.reason : "validation";
-    const status = reason === "price_unverified" ? 409 : 400;
+    const status = reason === "budget_exceeded" || reason === "price_unverified" ? 409 : 400;
     return send(response, status, { error: { code: reason, message: result.error.message, endpointId: parsed.data.endpointId } });
   }
   saveEditor(platform.db, store);

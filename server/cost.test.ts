@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 import { reserveForOperation } from "./cost";
-import { listReservations, openDatabase, reconcile, releaseReservation, reserve } from "./persist.mjs";
+import { budgetRoom, listReservations, openDatabase, reconcile, releaseReservation, reserve } from "./persist.mjs";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -68,6 +68,25 @@ describe("budget enforcement", () => {
     const blocked = reserveForOperation(db, { providerId: "anthropic", modelId: "claude-fable-5-2", operation: "input_tokens", quantity: 1, limits: { dailyMicros: 8_000_000 }, now });
     expect(priced.ok).toBe(true);
     expect(blocked.ok).toBe(false);
+    db.close();
+  });
+
+  it("reports the tightest remaining room and leaves empty caps off", () => {
+    const db = openDatabase(file());
+    const empty = budgetRoom(db, { now, limits: {} });
+    if (!empty.ok) throw new Error(empty.message);
+    expect(empty.roomMicros).toBeNull();
+    expect(budgetRoom(db, { now, limits: { dailyMicros: 0 }, projectId: "project-1" })).toMatchObject({ roomMicros: 0, scope: "daily" });
+    const open = budgetRoom(db, { now, limits: { projectMicros: 400_000, dailyMicros: 1_000_000, monthlyMicros: 100_000 }, projectId: "project-1" });
+    expect(open).toMatchObject({ roomMicros: 100_000, scope: "monthly" });
+    const run = budgetRoom(db, { now, limits: { runMicros: 250_000, dailyMicros: 1_000_000 }, projectId: "project-1", runId: "run-1" });
+    expect(run).toMatchObject({ roomMicros: 250_000, scope: "run" });
+    const held = reserve(db, { estimatedMicros: 250_000, limits: { runMicros: 250_000, dailyMicros: 1_000_000 }, now, providerId: "fal", operation: "video.generate", projectId: "project-1", runId: "run-1" });
+    expect(held.ok).toBe(true);
+    const nextRun = budgetRoom(db, { now, limits: { runMicros: 250_000, dailyMicros: 1_000_000 }, projectId: "project-1", runId: "run-2" });
+    expect(nextRun).toMatchObject({ roomMicros: 250_000, scope: "run" });
+    const sameRun = budgetRoom(db, { now, limits: { runMicros: 250_000, dailyMicros: 1_000_000 }, projectId: "project-1", runId: "run-1" });
+    expect(sameRun).toMatchObject({ roomMicros: 0, scope: "run" });
     db.close();
   });
 

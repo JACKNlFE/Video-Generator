@@ -5,7 +5,8 @@ import { executeTool } from "../../src/editor/registry";
 import { aspectRatios, MAX_MS, type Project } from "../../src/editor/schema";
 import { edit, fail, type EditorStore, type ToolError, type ToolResult } from "../../src/editor/store";
 import type { AppConfig } from "../config";
-import { applyWebhook, createJob, type JobRecord, type PersistDatabase } from "../persist.mjs";
+import { limitsFrom } from "../cost";
+import { applyWebhook, budgetRoom, createJob, releaseReservation, reserve, type JobRecord, type PersistDatabase } from "../persist.mjs";
 import { findTextToVideo } from "../providers/fal-catalog";
 import { MEDIA_EXTENSIONS } from "./ffmpeg";
 import { submitFalGeneration } from "./generate";
@@ -114,6 +115,39 @@ export function falQueueClient(apiKey: string): FalQueueClient {
   };
 }
 
+function releaseHold(db: PersistDatabase, reservationId: string | null, now: string): void {
+  if (!reservationId) return;
+  releaseReservation(db, reservationId, now);
+}
+
+function reserveGeneration(db: PersistDatabase, config: AppConfig, projectId: string, endpointId: string, now: string): { ok: true; reservationId: string | null } | { ok: false; code: string; message: string; scope?: string } {
+  const limits = limitsFrom(config);
+  const runId = limits.runMicros != null ? crypto.randomUUID() : null;
+  const room = budgetRoom(db, { limits, now, projectId, runId });
+  if (!room.ok) return { ok: false, code: room.code, message: room.message };
+  if (room.roomMicros == null) return { ok: true, reservationId: null };
+  if (!Number.isInteger(room.roomMicros) || room.roomMicros <= 0) {
+    const scope = room.scope ?? "budget";
+    return { ok: false, code: "budget_exceeded", message: `The ${scope} spending limit would be exceeded.`, scope };
+  }
+  const reserved = reserve(db, {
+    estimatedMicros: room.roomMicros,
+    limits,
+    now,
+    projectId,
+    runId,
+    providerId: "fal",
+    operation: "video.generate",
+    modelId: endpointId,
+    unit: "usd",
+  });
+  if (!reserved.ok) {
+    const scope = typeof reserved.scope === "string" ? reserved.scope : undefined;
+    return { ok: false, code: reserved.code, message: reserved.message, scope };
+  }
+  return { ok: true, reservationId: reserved.reservation.id };
+}
+
 export async function queueTextToVideo(input: {
   config: AppConfig;
   db: PersistDatabase;
@@ -124,7 +158,7 @@ export async function queueTextToVideo(input: {
   durationMs: number;
   aspectRatio: AspectRatio;
   endpointId: string;
-  /** Catalog prices are null. Tests pass an explicit estimate so a fake client can run. The page does not. */
+  /** Catalog prices are null. The page does not send a price. Tests may still pass one; it is not used as a per-second rate. */
   estimateMicros?: number | null;
   now: string;
   falClient?: FalQueueClient | null;
@@ -133,7 +167,13 @@ export async function queueTextToVideo(input: {
   const selected = findTextToVideo(input.endpointId);
   if (!selected) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", CHOOSE_MODEL_MESSAGE, { reason: "unknown_model" });
   const endpointId = selected.endpointId;
-  const estimateMicros = input.estimateMicros !== undefined ? input.estimateMicros : selected.priceUsd;
+  if (!input.config.falKey) {
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "FAL_KEY is not set. No generation was submitted. No video was made.", { reason: "not_configured" });
+  }
+  const held = reserveGeneration(input.db, input.config, input.projectId, endpointId, input.now);
+  if (!held.ok) {
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", `${held.message} No video was made.`, { reason: held.code, scope: held.scope });
+  }
   let submitted: { request_id: string; media?: FalMedia } | undefined;
   let gated: Awaited<ReturnType<typeof submitFalGeneration>>;
   try {
@@ -141,22 +181,26 @@ export async function queueTextToVideo(input: {
       endpointId,
       prompt: input.prompt,
       projectId: input.projectId,
-      estimateMicros,
+      estimateMicros: selected.priceUsd,
     }, async (id, body) => {
-      const client = input.falClient ?? (input.config.falKey ? falQueueClient(input.config.falKey) : null);
-      if (!client) throw new Error("missing fal client");
+      const client = input.falClient ?? falQueueClient(input.config.falKey ?? "");
       const result = await client.submit(id, body);
       submitted = result;
       return { request_id: result.request_id };
     });
   } catch {
+    releaseHold(input.db, held.reservationId, input.now);
     return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.", { reason: "submit_failed" });
   }
   if (!gated.ok) {
+    releaseHold(input.db, held.reservationId, input.now);
     return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", `${gated.message} No video was made.`, { reason: gated.code });
   }
   const ready = submitted;
-  if (!ready?.request_id) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.", { reason: "submit_failed" });
+  if (!ready?.request_id) {
+    releaseHold(input.db, held.reservationId, input.now);
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not submitted. No video was made.", { reason: "submit_failed" });
+  }
 
   const framed = applyFrame(input.store, input.projectId, input.expectedVersion, input.aspectRatio);
   let version = framed.ok ? framed.version : input.expectedVersion;
@@ -178,6 +222,7 @@ export async function queueTextToVideo(input: {
     now: input.now,
     kind: "video.generate",
     projectId: input.projectId,
+    reservationId: held.reservationId,
     providerRequestId: ready.request_id,
     payload: {
       prompt: input.prompt,

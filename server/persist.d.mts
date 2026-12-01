@@ -98,3 +98,9 @@ export function reconcile(db: PersistDatabase, input: {
 export function releaseReservation(db: PersistDatabase, id: string, now: string): { ok: true; reservation: ReservationRecord } | Failure;
 export function getReservation(db: PersistDatabase, id: string): ReservationRecord | null;
 export function listReservations(db: PersistDatabase): ReservationRecord[];
+export function budgetRoom(db: PersistDatabase, input: {
+  limits?: BudgetLimits;
+  now: string;
+  projectId?: string | null;
+  runId?: string | null;
+}): { ok: true; roomMicros: number | null; scope: string | null } | Failure;
