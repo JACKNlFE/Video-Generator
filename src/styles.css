@@ -10,7 +10,7 @@
 
 body { margin: 0; }
 
-button, input, select {
+button, input, select, textarea {
   font: inherit;
   color: inherit;
 }
@@ -26,13 +26,20 @@ button {
 button:hover { background: #384255; }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 
-input, select {
+input, select, textarea {
   background: #0e1014;
   border: 1px solid #3a4250;
   border-radius: 6px;
   padding: 6px 8px;
   width: 100%;
 }
+
+textarea { min-height: 88px; resize: vertical; }
+
+.generation { margin: 16px 0; }
+.generation .form { max-width: 640px; }
+.assistant { margin: 12px 0; }
+#manual-editing-heading, #video-generation-heading { font-size: 18px; }
 
 label {
   display: flex;

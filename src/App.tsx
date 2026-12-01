@@ -4,6 +4,7 @@ import { browserEditor, ensureProject, rememberProject } from "./editor/browserE
 import { executeTool } from "./editor/registry";
 import type { ProjectView, TimelineView } from "./editor/schema";
 import type { ToolError, ToolResult } from "./editor/store";
+import { TEXT_TO_VIDEO_MODELS } from "./editor/videoModels";
 
 function formatError(error: ToolError): string {
   const issues = error.details?.issues;
@@ -61,6 +62,9 @@ export function App() {
   const [assistantText, setAssistantText] = useState("");
   const [assistantNote, setAssistantNote] = useState<string | null>(null);
   const [providerLines, setProviderLines] = useState<string[]>([]);
+  const [generationPrompt, setGenerationPrompt] = useState("");
+  const [generationModel, setGenerationModel] = useState<string>(TEXT_TO_VIDEO_MODELS[0].endpointId);
+  const [generationNote, setGenerationNote] = useState<string | null>(null);
 
   async function postTool(name: string, input: unknown): Promise<ToolResult> {
     const response = await fetch("/api/editor/tools", {
@@ -216,6 +220,32 @@ export function App() {
     }
   }
 
+  async function onGenerate(event: FormEvent) {
+    event.preventDefault();
+    if (!project) return;
+    setGenerationNote(null);
+    try {
+      const response = await fetch("/api/generations", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          projectId: project.id,
+          prompt: generationPrompt.trim(),
+          endpointId: generationModel,
+        }),
+      });
+      const body = await response.json() as { error?: { message?: string }; message?: string };
+      if (!response.ok) {
+        setGenerationNote(body.error?.message ?? "Generation did not start.");
+        return;
+      }
+      setGenerationNote(body.message ?? "Generation started.");
+      if (apiMode) await refresh(project.id);
+    } catch {
+      setGenerationNote("The API is not running. Video generation needs the server.");
+    }
+  }
+
   const span = Math.max(timeline?.durationMs ?? 0, 10_000);
 
   return (
@@ -224,10 +254,74 @@ export function App() {
         <div>
           <h1>Video Generator</h1>
           <p>
-            Manual timeline editor. Ask for a new video in plain language, with no upload, or edit a clip you already have. When the API is running, this page and the assistant share one project. Without the API, edits stay in this browser tab.
+            Generate a video from a description, or edit the timeline by hand. When the API is running, both sections share one project. Without the API, manual edits stay in this browser tab.
           </p>
         </div>
-        <form className="history" onSubmit={(event) => {
+        <div className="history">
+          <button type="button" onClick={() => {
+            void fetch("/api/health").then(async (response) => {
+              if (!response.ok) {
+                setProviderLines(["API offline. Optional providers are not required for manual edits."]);
+                return;
+              }
+              const body = await response.json() as { reports?: Array<{ providerId: string; status: string }> };
+              setProviderLines((body.reports ?? []).map((report) => `${report.providerId}: ${report.status}`));
+            }).catch(() => setProviderLines(["API offline. Optional providers are not required for manual edits."]));
+          }}>Check providers</button>
+          {providerLines.map((line) => <p key={line} className="hint">{line}</p>)}
+        </div>
+        <div className="history">
+          <span className="version" data-testid="version">
+            Version {project?.version ?? "—"}
+          </span>
+          <button type="button" data-testid="undo" disabled={!view?.history.canUndo} onClick={() => project && run("undo", { projectId: project.id, expectedVersion: project.version }, "Undid the last edit.")}>
+            Undo
+          </button>
+          <button type="button" data-testid="redo" disabled={!view?.history.canRedo} onClick={() => project && run("redo", { projectId: project.id, expectedVersion: project.version }, "Redid the edit.")}>
+            Redo
+          </button>
+        </div>
+      </header>
+
+      {error ? <p className="banner error" role="alert" data-testid="error">{error}</p> : null}
+      {status ? <p className="banner status" role="status" data-testid="status">{status}</p> : null}
+
+      <section className="panel generation" data-testid="video-generation" aria-labelledby="video-generation-heading">
+        <h2 id="video-generation-heading">Video generation</h2>
+        <p className="hint">Describe the video, choose a model, then generate. The selected endpoint id is sent to the server. The provider key stays on the server.</p>
+        <form className="form" onSubmit={onGenerate}>
+          <label>
+            Describe the video
+            <textarea
+              value={generationPrompt}
+              onChange={(event) => setGenerationPrompt(event.target.value)}
+              placeholder="A 10 second vertical video of a lighthouse at dusk"
+              data-testid="generation-prompt"
+              required
+            />
+          </label>
+          <label>
+            Model
+            <select
+              aria-label="Model"
+              value={generationModel}
+              onChange={(event) => setGenerationModel(event.target.value)}
+              data-testid="generation-model"
+            >
+              {TEXT_TO_VIDEO_MODELS.map((model) => (
+                <option key={model.endpointId} value={model.endpointId}>{model.label}</option>
+              ))}
+            </select>
+          </label>
+          <button type="submit" data-testid="generate-video" disabled={!project}>Generate</button>
+        </form>
+        {generationNote ? <p className="hint" data-testid="generation-note">{generationNote}</p> : null}
+      </section>
+
+      <section data-testid="manual-editing" aria-labelledby="manual-editing-heading">
+        <h2 id="manual-editing-heading">Manual editing</h2>
+        <p className="hint">Timeline, clips, and the clip-edit assistant.</p>
+        <form className="history assistant" onSubmit={(event) => {
           event.preventDefault();
           if (!project) return;
           const text = `${assistantText} project:${project.id}${selectedClipId ? ` clip:${selectedClipId}` : ""}`;
@@ -246,38 +340,12 @@ export function App() {
           }).catch(() => setAssistantNote("The API is not running. The manual editor on this page still works."));
         }}>
           <label>
-            Assistant
-            <input value={assistantText} onChange={(event) => setAssistantText(event.target.value)} placeholder="Make a 10 second vertical video, or ask for an edit" data-testid="assistant-text" />
+            Clip assistant
+            <input value={assistantText} onChange={(event) => setAssistantText(event.target.value)} placeholder="Select a clip, then ask for a glow" data-testid="assistant-text" />
           </label>
           <button type="submit">Ask</button>
           {assistantNote ? <p className="hint" data-testid="assistant-note">{assistantNote}</p> : null}
-          <button type="button" onClick={() => {
-            void fetch("/api/health").then(async (response) => {
-              if (!response.ok) {
-                setProviderLines(["API offline. Optional providers are not required for manual edits."]);
-                return;
-              }
-              const body = await response.json() as { reports?: Array<{ providerId: string; status: string }> };
-              setProviderLines((body.reports ?? []).map((report) => `${report.providerId}: ${report.status}`));
-            }).catch(() => setProviderLines(["API offline. Optional providers are not required for manual edits."]));
-          }}>Check providers</button>
-          {providerLines.map((line) => <p key={line} className="hint">{line}</p>)}
         </form>
-        <div className="history">
-          <span className="version" data-testid="version">
-            Version {project?.version ?? "—"}
-          </span>
-          <button type="button" data-testid="undo" disabled={!view?.history.canUndo} onClick={() => project && run("undo", { projectId: project.id, expectedVersion: project.version }, "Undid the last edit.")}>
-            Undo
-          </button>
-          <button type="button" data-testid="redo" disabled={!view?.history.canRedo} onClick={() => project && run("redo", { projectId: project.id, expectedVersion: project.version }, "Redid the edit.")}>
-            Redo
-          </button>
-        </div>
-      </header>
-
-      {error ? <p className="banner error" role="alert" data-testid="error">{error}</p> : null}
-      {status ? <p className="banner status" role="status" data-testid="status">{status}</p> : null}
 
       <div className="settings">
         <form className="row" onSubmit={onNewProject}>
@@ -591,6 +659,7 @@ export function App() {
           </section>
         </div>
       </div>
+      </section>
     </div>
   );
 }

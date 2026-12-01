@@ -35,7 +35,7 @@ export function authorized(token: string | null, header: string | undefined, met
   return header === `Bearer ${token}`;
 }
 
-/** The editor page does not send APP_AUTH_TOKEN. Ask, timeline tools, and uploads stay open. */
+/** The editor page does not send APP_AUTH_TOKEN. Generation, Ask, timeline tools, and uploads stay open. */
 export function editorPageWrite(pathname: string): boolean {
-  return pathname === "/agent/turns" || pathname === "/media/upload" || pathname.startsWith("/editor");
+  return pathname === "/generations" || pathname === "/agent/turns" || pathname === "/media/upload" || pathname.startsWith("/editor");
 }

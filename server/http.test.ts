@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AnthropicMessagesClient } from "./agent/loop";
 import { loadConfig } from "./config";
 import { startServer, type ServerHandle } from "./http";
-import type { FalQueueClient } from "./media/text-to-video";
+import { queueTextToVideo, type FalQueueClient } from "./media/text-to-video";
+import { editorFor } from "./studio";
 import { resetRateLimits } from "./security";
 import { mediaWorkerSignature } from "./webhooks";
 import { createPlatform } from "./platform";
@@ -22,14 +23,14 @@ afterEach(() => {
 
 const fixedNow = () => new Date(1764100000 * 1000);
 
-async function boot(env: Record<string, string> = {}, fetchImpl?: typeof fetch, staticRoot: string | null = null, clients: { anthropicClient?: AnthropicMessagesClient | null; falClient?: FalQueueClient | null } = {}): Promise<{ handle: ServerHandle; db: PersistDatabase; base: string }> {
+async function boot(env: Record<string, string> = {}, fetchImpl?: typeof fetch, staticRoot: string | null = null, clients: { anthropicClient?: AnthropicMessagesClient | null; falClient?: FalQueueClient | null } = {}): Promise<{ handle: ServerHandle; db: PersistDatabase; base: string; config: ReturnType<typeof loadConfig> }> {
   const dir = mkdtempSync(join(tmpdir(), "vg-http-"));
   dirs.push(dir);
   const config = loadConfig({ ...env, JOBS_DB_PATH: join(dir, "jobs.sqlite"), MEDIA_ROOT: join(dir, "media"), HOST: "127.0.0.1" });
   const db = openDatabase(config.jobsDbPath);
   const platform = createPlatform(config, db);
   const handle = await startServer(platform, { port: 0, now: fixedNow, fetchImpl, staticRoot, ...clients });
-  return { handle, db, base: `http://127.0.0.1:${handle.port}` };
+  return { handle, db, base: `http://127.0.0.1:${handle.port}`, config };
 }
 
 function rawGet(port: number, path: string): Promise<{ status: number; body: string }> {
@@ -256,93 +257,21 @@ describe("http api", () => {
     db.close();
   });
 
-  it("asks for a video on an empty project without an upload or an owner token", async () => {
+  it("accepts a selected text-to-video model without FAL_VIDEO_MODEL and refuses while prices are unset", async () => {
     resetRateLimits();
-    const seen: Array<{ model: string; system: string; tools: string[] }> = [];
+    let modelCalls = 0;
     let falCalls = 0;
     const anthropicClient: AnthropicMessagesClient = {
       messages: {
-        async create(body) {
-          seen.push({ model: body.model, system: body.system, tools: body.tools.map((tool) => tool.name) });
-          return {
-            stop_reason: "end_turn",
-            content: [
-              { type: "text", text: "Upload a video first, then ask." },
-              { type: "tool_use", name: "queueTextToVideo", input: { prompt: "a lighthouse at dusk", durationMs: 10_000, aspectRatio: "9:16" } },
-            ],
-          };
+        async create() {
+          modelCalls += 1;
+          throw new Error("Anthropic was called");
         },
       },
     };
     const falClient: FalQueueClient = { async submit() { falCalls += 1; throw new Error("Fal was called"); } };
     const { handle, db, base } = await boot(
-      { ANTHROPIC_API_KEY: "configured-for-test", APP_AUTH_TOKEN: "owner-token" },
-      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
-      null,
-      { anthropicClient, falClient },
-    );
-    const created = await fetch(`${base}/editor/tools`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "createProject", input: { name: "Empty" } }),
-    });
-    const project = await created.json() as { output: { project: { id: string } } };
-    const asked = await fetch(`${base}/agent/turns`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ projectId: project.output.project.id, text: "make a 10 second vertical video of a lighthouse at dusk" }),
-    });
-    const body = await asked.json() as { configured: boolean; liveVerified: boolean; text: string };
-    expect(asked.status).toBe(200);
-    expect(body.configured).toBe(true);
-    expect(body.liveVerified).toBe(false);
-    expect(body.text).toContain("FAL_VIDEO_MODEL");
-    expect(body.text).toContain("No video was made");
-    expect(body.text.toLowerCase()).not.toContain("upload");
-    expect(falCalls).toBe(0);
-    expect(seen[0]?.model).toBe("claude-fable-5-2");
-    expect(seen[0]?.tools).toContain("queueTextToVideo");
-    expect(seen[0]?.tools).not.toContain("generateVideo");
-    const inspected = await fetch(`${base}/editor/tools`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "inspectProject", input: { projectId: project.output.project.id } }),
-    });
-    const view = await inspected.json() as { output: { project: { clips: unknown[]; media: unknown[] } } };
-    expect(view.output.project.clips).toEqual([]);
-    expect(view.output.project.media).toEqual([]);
-    const locked = await fetch(`${base}/jobs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "media.probe", payload: {} }) });
-    expect(locked.status).toBe(401);
-    await handle.close();
-    db.close();
-  });
-
-  it("queues a fake Fal text-to-video job and puts the returned clip on the timeline", async () => {
-    resetRateLimits();
-    const falCalls: Array<{ endpointId: string; input: { prompt: string } }> = [];
-    const anthropicClient: AnthropicMessagesClient = {
-      messages: {
-        async create(body) {
-          expect(body.model).toBe("claude-fable-5-2");
-          return {
-            stop_reason: "end_turn",
-            content: [{
-              type: "tool_use",
-              name: "queueTextToVideo",
-              input: { prompt: "lighthouse at dusk, vertical, 10 seconds", durationMs: 10_000, aspectRatio: "9:16" },
-            }],
-          };
-        },
-      },
-    };
-    const falClient: FalQueueClient = {
-      async submit(endpointId, input) {
-        falCalls.push({ endpointId, input });
-        return { request_id: "req-video-1", media: { bytes: Buffer.from("fake-mp4"), extension: "mp4" } };
-      },
-    };
-    const { handle, db, base } = await boot(
-      { ANTHROPIC_API_KEY: "configured-for-test", FAL_VIDEO_MODEL: "owner-selected-video-model" },
+      { ANTHROPIC_API_KEY: "configured-for-test", APP_AUTH_TOKEN: "owner-token", FAL_KEY: "test-key", FAL_VIDEO_MODEL: "" },
       async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
       null,
       { anthropicClient, falClient },
@@ -353,21 +282,104 @@ describe("http api", () => {
       body: JSON.stringify({ name: "createProject", input: { name: "Empty" } }),
     });
     const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const generated = await fetch(`${base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        projectId,
+        prompt: "a 10 second vertical video of a lighthouse at dusk",
+        endpointId: "fal-ai/veo3.1",
+      }),
+    });
+    const body = await generated.json() as { error: { code: string; message: string; endpointId: string } };
+    expect(generated.status).toBe(409);
+    expect(body.error.code).toBe("price_unverified");
+    expect(body.error.endpointId).toBe("fal-ai/veo3.1");
+    expect(body.error.message).toContain("Fal prices are unset");
+    expect(body.error.message).toContain("No video was made");
+    expect(body.error.message).not.toContain("FAL_VIDEO_MODEL");
+    expect(falCalls).toBe(0);
+    expect(modelCalls).toBe(0);
+    const unknown = await fetch(`${base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId, prompt: "a 10 second video of a lighthouse", endpointId: "owner-selected-video-model" }),
+    });
+    const rejected = await unknown.json() as { error: { code: string; message: string } };
+    expect(unknown.status).toBe(400);
+    expect(rejected.error.code).toBe("unknown_model");
+    expect(rejected.error.message).not.toContain("FAL_VIDEO_MODEL");
+    expect(falCalls).toBe(0);
     const asked = await fetch(`${base}/agent/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ projectId, text: "make a 10 second vertical video of a lighthouse at dusk" }),
     });
-    const body = await asked.json() as { liveVerified: boolean; text: string; results: Array<{ output?: { jobId?: string } }> };
-    expect(body.liveVerified).toBe(false);
-    expect(body.text).toContain("completed");
-    expect(body.text).toContain("timeline");
-    expect(body.text.toLowerCase()).not.toContain("upload");
-    expect(falCalls).toEqual([{ endpointId: "owner-selected-video-model", input: { prompt: "lighthouse at dusk, vertical, 10 seconds" } }]);
-    const jobId = body.results.find((result) => result.output?.jobId)?.output?.jobId;
+    const turn = await asked.json() as { text: string };
+    expect(asked.status).toBe(200);
+    expect(turn.text).toContain("Video generation");
+    expect(turn.text).toContain("No video was made");
+    expect(modelCalls).toBe(0);
+    const inspected = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "inspectProject", input: { projectId } }),
+    });
+    const view = await inspected.json() as { output: { project: { clips: unknown[]; media: unknown[] } } };
+    expect(view.output.project.clips).toEqual([]);
+    expect(view.output.project.media).toEqual([]);
+    const locked = await fetch(`${base}/jobs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "media.probe", payload: {} }) });
+    expect(locked.status).toBe(401);
+    await handle.close();
+    db.close();
+  });
+
+  it("queues a fake Fal job for the selected endpoint when an estimate is explicit and FAL_VIDEO_MODEL is empty", async () => {
+    resetRateLimits();
+    const falCalls: Array<{ endpointId: string; input: { prompt: string } }> = [];
+    const falClient: FalQueueClient = {
+      async submit(endpointId, input) {
+        falCalls.push({ endpointId, input });
+        return { request_id: "req-video-1", media: { bytes: Buffer.from("fake-mp4"), extension: "mp4" } };
+      },
+    };
+    const { handle, db, base, config } = await boot(
+      { FAL_KEY: "test-key", FAL_VIDEO_MODEL: "" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Empty" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const queued = await queueTextToVideo({
+      config,
+      db,
+      store: editorFor(db),
+      projectId,
+      expectedVersion: 1,
+      prompt: "lighthouse at dusk, vertical, 10 seconds",
+      durationMs: 10_000,
+      aspectRatio: "9:16",
+      endpointId: "fal-ai/kling-video/v3/pro/text-to-video",
+      estimateMicros: 1,
+      now: fixedNow().toISOString(),
+      falClient,
+    });
+    expect(queued.ok).toBe(true);
+    if (!queued.ok) throw new Error("queue");
+    const body = queued.output as { jobId: string; message: string };
+    expect(body.message).toContain("completed");
+    expect(body.message).toContain("timeline");
+    expect(body.message.toLowerCase()).not.toContain("upload");
+    expect(falCalls).toEqual([{ endpointId: "fal-ai/kling-video/v3/pro/text-to-video", input: { prompt: "lighthouse at dusk, vertical, 10 seconds" } }]);
+    const jobId = body.jobId;
     const job = await (await fetch(`${base}/jobs/${jobId}`)).json() as { job: { status: string; payload: Record<string, unknown> } };
     expect(job.job.status).toBe("completed");
-    expect(job.job.payload).toMatchObject({ endpointId: "owner-selected-video-model", durationMs: 10_000, aspectRatio: "9:16" });
+    expect(job.job.payload).toMatchObject({ endpointId: "fal-ai/kling-video/v3/pro/text-to-video", durationMs: 10_000, aspectRatio: "9:16" });
     expect(job.job.payload).not.toHaveProperty("priceUsd");
     expect(JSON.stringify(job.job.payload)).not.toContain("estimate");
     const inspected = await fetch(`${base}/editor/tools`, {
@@ -389,16 +401,6 @@ describe("http api", () => {
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const jwk = publicKey.export({ format: "jwk" }) as { x: string };
     const fetched: string[] = [];
-    const anthropicClient: AnthropicMessagesClient = {
-      messages: {
-        async create() {
-          return {
-            stop_reason: "end_turn",
-            content: [{ type: "tool_use", name: "queueTextToVideo", input: { prompt: "a kite", durationMs: 10_000, aspectRatio: "9:16" } }],
-          };
-        },
-      },
-    };
     const falClient: FalQueueClient = { async submit() { return { request_id: "req-later" }; } };
     const fetchImpl: typeof fetch = async (url) => {
       const href = String(url);
@@ -406,11 +408,11 @@ describe("http api", () => {
       if (href.includes("clip.mp4")) return new Response(Buffer.from("later-mp4"), { status: 200, headers: { "content-type": "video/mp4" } });
       return Response.json({ keys: [{ x: jwk.x }] });
     };
-    const { handle, db, base } = await boot(
-      { ANTHROPIC_API_KEY: "configured-for-test", FAL_VIDEO_MODEL: "owner-selected-video-model" },
+    const { handle, db, base, config } = await boot(
+      { FAL_KEY: "test-key", FAL_VIDEO_MODEL: "" },
       fetchImpl,
       null,
-      { anthropicClient, falClient },
+      { falClient },
     );
     const created = await fetch(`${base}/editor/tools`, {
       method: "POST",
@@ -418,14 +420,26 @@ describe("http api", () => {
       body: JSON.stringify({ name: "createProject", input: { name: "Later" } }),
     });
     const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
-    const asked = await fetch(`${base}/agent/turns`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ projectId, text: "make a 10 second vertical video of a kite" }),
+    const queued = await queueTextToVideo({
+      config,
+      db,
+      store: editorFor(db),
+      projectId,
+      expectedVersion: 1,
+      prompt: "a kite",
+      durationMs: 10_000,
+      aspectRatio: "9:16",
+      endpointId: "bytedance/seedance-2.5/text-to-video",
+      estimateMicros: 1,
+      now: fixedNow().toISOString(),
+      falClient,
+      fetchImpl,
     });
-    const body = await asked.json() as { text: string; results: Array<{ output?: { jobId?: string } }> };
-    expect(body.text).toContain("queued");
-    expect(body.text).toContain("no clip was added");
+    expect(queued.ok).toBe(true);
+    if (!queued.ok) throw new Error("queue");
+    const body = queued.output as { message: string };
+    expect(body.message).toContain("queued");
+    expect(body.message).toContain("no clip was added");
     const raw = Buffer.from(JSON.stringify({ request_id: "req-later", status: "OK", payload: { video: { url: "https://media.test/clip.mp4" } } }));
     const timestamp = "1764100000";
     const message = Buffer.from(["req-later", "user-1", timestamp, createHash("sha256").update(raw).digest("hex")].join("\n"));

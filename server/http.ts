@@ -18,7 +18,7 @@ import {
   retryJob,
   updateProgress,
 } from "./persist.mjs";
-import { attachCompletedVideo, type FalQueueClient } from "./media/text-to-video";
+import { attachCompletedVideo, queueTextToVideo, readVideoRequest, type FalQueueClient } from "./media/text-to-video";
 import { allowRequest, authorized, editorPageWrite } from "./security";
 import { editorFor, handleStudio, saveEditor } from "./studio";
 import { serveStatic } from "./static";
@@ -44,6 +44,12 @@ const reserveBody = z.object({
   jobId: z.string().min(1).max(200).optional(),
   quantity: z.number().nonnegative().optional(),
   useRegistryPrice: z.boolean().optional(),
+}).strict();
+
+const generationBody = z.object({
+  projectId: z.string().min(1).max(200),
+  prompt: z.string().trim().min(1).max(2000),
+  endpointId: z.string().min(1).max(160),
 }).strict();
 
 const reconcileBody = z.object({ actualUsd: z.string().regex(/^\d+(?:\.\d{1,6})?$/) }).strict();
@@ -98,6 +104,10 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
     send(response, 401, { error: { code: "unauthorized", message: "This action needs the owner token." } });
     return;
   }
+  if (method === "POST" && url.pathname === "/generations") {
+    await postGeneration(platform, request, response, deps);
+    return;
+  }
   if (url.pathname.startsWith("/editor") || url.pathname === "/media/upload" || url.pathname === "/agent/turns") {
     const body = await readBody(request, url.pathname === "/media/upload" ? 100_000_000 : 1_000_000);
     if (url.pathname === "/agent/turns") {
@@ -110,8 +120,6 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
         userText: payload.text ?? "",
         now: deps.now().toISOString(),
         anthropicClient: deps.anthropicClient,
-        falClient: deps.falClient,
-        fetchImpl: deps.fetchImpl,
       });
       saveEditor(platform.db, store);
       send(response, 200, turn);
@@ -228,6 +236,33 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
 function defaultEditorRoot(): string | null {
   const root = join(process.cwd(), "dist");
   return existsSync(root) ? root : null;
+}
+
+async function postGeneration(platform: Platform, request: IncomingMessage, response: ServerResponse, deps: { now: () => Date; fetchImpl: typeof fetch; falClient: FalQueueClient | null }) {
+  const parsed = generationBody.safeParse(await readJson(request));
+  if (!parsed.success) return send(response, 400, { error: { code: "validation", message: "Invalid generation request.", details: parsed.error.issues } });
+  const video = readVideoRequest({ prompt: parsed.data.prompt }, parsed.data.prompt);
+  if ("error" in video) return send(response, 400, { error: { code: "validation", message: video.error, endpointId: parsed.data.endpointId } });
+  const store = editorFor(platform.db);
+  const result = await queueTextToVideo({
+    config: platform.config,
+    db: platform.db,
+    store,
+    projectId: parsed.data.projectId,
+    expectedVersion: store.sessions.get(parsed.data.projectId)?.project.version ?? 1,
+    now: deps.now().toISOString(),
+    falClient: deps.falClient,
+    fetchImpl: deps.fetchImpl,
+    endpointId: parsed.data.endpointId,
+    ...video,
+  });
+  if (!result.ok) {
+    const reason = typeof result.error.details?.reason === "string" ? result.error.details.reason : "validation";
+    const status = reason === "price_unverified" ? 409 : 400;
+    return send(response, status, { error: { code: reason, message: result.error.message, endpointId: parsed.data.endpointId } });
+  }
+  saveEditor(platform.db, store);
+  send(response, 202, result.output);
 }
 
 async function createReservation(platform: Platform, request: IncomingMessage, response: ServerResponse, deps: { now: () => Date }) {
