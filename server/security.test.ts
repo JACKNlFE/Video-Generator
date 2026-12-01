@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowRequest, authorized, mediaSignatureMatches, resetRateLimits, signMediaName } from "./security";
+import { allowRequest, authorized, editorPageWrite, mediaSignatureMatches, resetRateLimits, signMediaName } from "./security";
 
 describe("owner security helpers", () => {
   it("requires the bearer token for changes and rate-limits a key", () => {
@@ -7,6 +7,10 @@ describe("owner security helpers", () => {
     expect(authorized("secret", "Bearer secret", "POST")).toBe(true);
     expect(authorized("secret", "Bearer wrong", "POST")).toBe(false);
     expect(authorized("secret", undefined, "GET")).toBe(true);
+    expect(editorPageWrite("/agent/turns")).toBe(true);
+    expect(editorPageWrite("/editor/tools")).toBe(true);
+    expect(editorPageWrite("/media/upload")).toBe(true);
+    expect(editorPageWrite("/jobs")).toBe(false);
     resetRateLimits();
     expect(allowRequest("client", 0, 2, 1000)).toBe(true);
     expect(allowRequest("client", 10, 2, 1000)).toBe(true);

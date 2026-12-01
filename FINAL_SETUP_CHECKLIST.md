@@ -43,9 +43,9 @@ Restart `npm run server` after you change `.env`.
 | Address the API binds | `HOST` |
 | Port | `PORT` |
 
-On your computer, leave `HOST` as `127.0.0.1`. `npm run dev` and `npm run server` stay on `127.0.0.1`. `GET` health stays open. Changes require `Authorization: Bearer` plus `APP_AUTH_TOKEN` when that value is set.
+On your computer, leave `HOST` as `127.0.0.1`. `npm run dev` and `npm run server` stay on `127.0.0.1`. `GET` health stays open. The editor page does not send `APP_AUTH_TOKEN`. Ask, editor tools, and uploads work without it. Other changes require `Authorization: Bearer` plus `APP_AUTH_TOKEN` when that value is set.
 
-On Railway, leave `HOST` and `PORT` empty. Railway sets `PORT`. The process binds `0.0.0.0` so Railway can reach it, including when `HOST=127.0.0.1` was copied in by mistake. The editor page does not send `APP_AUTH_TOKEN`. With that token set, the page still opens and timeline saves stay in the browser tab.
+On Railway, leave `HOST` and `PORT` empty. Railway sets `PORT`. The process binds `0.0.0.0` so Railway can reach it, including when `HOST=127.0.0.1` was copied in by mistake. The editor page does not send `APP_AUTH_TOKEN`. Set `FAL_VIDEO_MODEL` before a plain-language request can generate a clip.
 
 ## 5. Optional services
 
@@ -121,7 +121,7 @@ Set these in Railway variables before other people can open the URL, and before 
 | One UTC day | `MAX_DAILY_SPEND_USD` |
 | One UTC month | `MAX_MONTHLY_SPEND_USD` |
 
-`APP_AUTH_TOKEN` is a long random string. The editor page does not send it. With it set, API changes from the page are refused and the timeline stays in the browser tab. `GET /health` stays open. Do not put the token in the page or in git.
+`APP_AUTH_TOKEN` is a long random string. The editor page does not send it. Ask, editor tools, and uploads still work. Other API changes require the bearer token. `GET /health` stays open. Do not put the token in the page or in git. Set `FAL_VIDEO_MODEL` before a real clip can generate.
 
 Optional provider keys use the same names as `.env.example`. Add one, let Railway redeploy, and only then open `https://your-domain/health?verify=1` if you accept that provider's current billing. This repository did not run that check against a live provider.
 

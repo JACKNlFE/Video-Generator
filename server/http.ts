@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { z } from "zod";
-import { anthropicPlanner, runAgentTurn } from "./agent/loop";
+import { handleAgentTurn } from "./agent/turn";
+import type { AnthropicMessagesClient } from "./agent/loop";
 import { limitsFrom, reserveForOperation } from "./cost";
 import { usdToMicros } from "./money";
 import type { Platform } from "./platform";
@@ -17,7 +18,8 @@ import {
   retryJob,
   updateProgress,
 } from "./persist.mjs";
-import { allowRequest, authorized } from "./security";
+import { attachCompletedVideo, type FalQueueClient } from "./media/text-to-video";
+import { allowRequest, authorized, editorPageWrite } from "./security";
 import { editorFor, handleStudio, saveEditor } from "./studio";
 import { serveStatic } from "./static";
 import { loadFalJwks, verifyFalSignature, verifyMediaWorkerSignature, verifySharedSecret, type FalJwk } from "./webhooks";
@@ -49,14 +51,14 @@ const progressBody = z.object({ progress: z.number().int().min(0).max(100) }).st
 
 export type ServerHandle = { server: Server; port: number; editorRoot: string | null; close: () => Promise<void> };
 
-export function startServer(platform: Platform, options: { port?: number; fetchImpl?: typeof fetch; now?: () => Date; staticRoot?: string | null } = {}): Promise<ServerHandle> {
+export function startServer(platform: Platform, options: { port?: number; fetchImpl?: typeof fetch; now?: () => Date; staticRoot?: string | null; anthropicClient?: AnthropicMessagesClient | null; falClient?: FalQueueClient | null } = {}): Promise<ServerHandle> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => new Date());
   const staticRoot = options.staticRoot === undefined ? defaultEditorRoot() : options.staticRoot;
   const jwksCache: { keys: FalJwk[] | null; fetchedAt: number } = { keys: null, fetchedAt: 0 };
   const server = createServer(async (request, response) => {
     try {
-      await route(platform, request, response, { fetchImpl, now, jwksCache, staticRoot });
+      await route(platform, request, response, { fetchImpl, now, jwksCache, staticRoot, anthropicClient: options.anthropicClient ?? null, falClient: options.falClient ?? null });
     } catch (error) {
       if (error instanceof SyntaxError) {
         send(response, 400, { error: { code: "validation", message: "The request body is not JSON." } });
@@ -82,7 +84,7 @@ export function startServer(platform: Platform, options: { port?: number; fetchI
   });
 }
 
-async function route(platform: Platform, request: IncomingMessage, response: ServerResponse, deps: { fetchImpl: typeof fetch; now: () => Date; jwksCache: { keys: FalJwk[] | null; fetchedAt: number }; staticRoot: string | null }) {
+async function route(platform: Platform, request: IncomingMessage, response: ServerResponse, deps: { fetchImpl: typeof fetch; now: () => Date; jwksCache: { keys: FalJwk[] | null; fetchedAt: number }; staticRoot: string | null; anthropicClient: AnthropicMessagesClient | null; falClient: FalQueueClient | null }) {
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
   const method = request.method ?? "GET";
   const apiPrefixed = url.pathname === "/api" || url.pathname.startsWith("/api/");
@@ -92,7 +94,7 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
     send(response, 429, { error: { code: "rate_limited", message: "Too many requests." } });
     return;
   }
-  if (!authorized(platform.config.appAuthToken, request.headers.authorization, method)) {
+  if (!editorPageWrite(url.pathname) && !authorized(platform.config.appAuthToken, request.headers.authorization, method)) {
     send(response, 401, { error: { code: "unauthorized", message: "This action needs the owner token." } });
     return;
   }
@@ -100,34 +102,19 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
     const body = await readBody(request, url.pathname === "/media/upload" ? 100_000_000 : 1_000_000);
     if (url.pathname === "/agent/turns") {
       const payload = JSON.parse(body.toString("utf8")) as { projectId?: string; text?: string };
-      const selection = platform.select("llm", "execution");
-      if (!platform.config.anthropicApiKey || !selection.ok || !selection.modelId) {
-        send(response, 200, { configured: false, liveVerified: false, provider: "anthropic", text: "", results: [], stopped: "not-configured" });
-        return;
-      }
       const store = editorFor(platform.db);
-      const model = await anthropicPlanner(platform.config.anthropicApiKey, selection.modelId);
-      const turn = await runAgentTurn({
-        model,
+      const turn = await handleAgentTurn({
+        platform,
         store,
         projectId: payload.projectId ?? "",
         userText: payload.text ?? "",
-        maxIterations: 4,
-        beforeIteration: () => {
-          const reserved = reserveForOperation(platform.db, {
-            providerId: "anthropic",
-            modelId: selection.modelId,
-            operation: "input_tokens",
-            quantity: 1000,
-            limits: limitsFrom(platform.config),
-            now: deps.now().toISOString(),
-            projectId: payload.projectId,
-          });
-          return reserved.ok ? { ok: true } : { ok: false, reason: "budget" };
-        },
+        now: deps.now().toISOString(),
+        anthropicClient: deps.anthropicClient,
+        falClient: deps.falClient,
+        fetchImpl: deps.fetchImpl,
       });
       saveEditor(platform.db, store);
-      send(response, 200, { configured: true, ...turn });
+      send(response, 200, turn);
       return;
     }
     const handled = await handleStudio({
@@ -299,6 +286,11 @@ async function falWebhook(platform: Platform, request: IncomingMessage, response
     result: payload.payload ?? null,
     error: outcome === "failed" ? { code: "provider_failed", message: typeof payload.error === "string" ? payload.error : "Fal reported an error.", retryable: true } : null,
   });
+  if (outcome === "completed" && result.ok && result.applied && result.job?.kind === "video.generate") {
+    const store = editorFor(platform.db);
+    const placed = await attachCompletedVideo({ store, config: platform.config, job: result.job, fetchImpl: deps.fetchImpl });
+    if (placed) saveEditor(platform.db, store);
+  }
   send(response, 200, result);
 }
 

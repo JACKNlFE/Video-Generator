@@ -248,7 +248,7 @@ Railway runs one service from the root `Dockerfile`. The same process serves `di
 - Do not put long media work inside a short HTTP function. The job route only records the job. A worker with FFmpeg or Python should consume `POST /jobs` on the media-worker URL later.
 - Set `WEBHOOK_BASE_URL` to the public origin, with no path, so `GET /providers` prints the webhook URLs to register at Fal and AssemblyAI.
 - Set the budget variables before any paid provider is called.
-- On Railway, leave `HOST` and `PORT` empty. Railway sets `PORT`, and the process binds `0.0.0.0`. There is no user login in this stage. `APP_AUTH_TOKEN` locks changes, and the editor page does not send that token.
+- On Railway, leave `HOST` and `PORT` empty. Railway sets `PORT`, and the process binds `0.0.0.0`. There is no user login in this stage. The editor page does not send `APP_AUTH_TOKEN`. Ask, editor tools, and uploads work without that header. Other changes still require it when the token is set. Set `FAL_VIDEO_MODEL` on Railway before a plain-language request can generate a clip. Leave it empty until you choose an endpoint id.
 - Preview and production differ by which keys, budgets, `TRIGGER_API_URL`, and database URL you inject. Neon and Trigger stay optional. R2, when configured, replaces local disk as the selected storage provider.
 - Rotate a leaked key at the provider. The SQLite file and logs must not contain it. Health details redact connection URLs.
 
