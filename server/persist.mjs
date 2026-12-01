@@ -375,6 +375,23 @@ export function listReservations(db) {
   return db.prepare("SELECT * FROM reservations ORDER BY created_at, id").all().map(mapReservation);
 }
 
+/** Remaining micros under the tightest configured cap. Null room means every cap is off. */
+export function budgetRoom(db, input) {
+  const looked = scopeChecks(db, input, input.limits ?? {}, input.now);
+  if (looked.error) return looked.error;
+  if (looked.checks.length === 0) return { ok: true, roomMicros: null, scope: null };
+  let roomMicros = looked.checks[0].limit - looked.checks[0].used;
+  let scope = looked.checks[0].scope;
+  for (const check of looked.checks.slice(1)) {
+    const left = check.limit - check.used;
+    if (left < roomMicros) {
+      roomMicros = left;
+      scope = check.scope;
+    }
+  }
+  return { ok: true, roomMicros, scope };
+}
+
 function scopeChecks(db, input, limits, now) {
   const checks = [];
   if (limits.projectMicros != null) {

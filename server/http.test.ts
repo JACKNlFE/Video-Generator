@@ -12,7 +12,7 @@ import { editorFor } from "./studio";
 import { resetRateLimits } from "./security";
 import { mediaWorkerSignature } from "./webhooks";
 import { createPlatform } from "./platform";
-import { openDatabase } from "./persist.mjs";
+import { listReservations, openDatabase } from "./persist.mjs";
 import type { PersistDatabase } from "./persist.d.mts";
 import { resolveInside } from "./static";
 
@@ -257,10 +257,10 @@ describe("http api", () => {
     db.close();
   });
 
-  it("accepts a selected text-to-video model without FAL_VIDEO_MODEL and refuses while prices are unset", async () => {
+  it("submits a selected text-to-video model when prices are unset and budget caps are empty", async () => {
     resetRateLimits();
     let modelCalls = 0;
-    let falCalls = 0;
+    const falCalls: Array<{ endpointId: string; input: { prompt: string } }> = [];
     const anthropicClient: AnthropicMessagesClient = {
       messages: {
         async create() {
@@ -269,9 +269,23 @@ describe("http api", () => {
         },
       },
     };
-    const falClient: FalQueueClient = { async submit() { falCalls += 1; throw new Error("Fal was called"); } };
+    const falClient: FalQueueClient = {
+      async submit(endpointId, input) {
+        falCalls.push({ endpointId, input });
+        return { request_id: "req-page" };
+      },
+    };
     const { handle, db, base } = await boot(
-      { ANTHROPIC_API_KEY: "configured-for-test", APP_AUTH_TOKEN: "owner-token", FAL_KEY: "test-key", FAL_VIDEO_MODEL: "" },
+      {
+        ANTHROPIC_API_KEY: "configured-for-test",
+        APP_AUTH_TOKEN: "owner-token",
+        FAL_KEY: "test-key",
+        FAL_VIDEO_MODEL: "",
+        DEFAULT_PROJECT_BUDGET_USD: "",
+        MAX_RUN_SPEND_USD: "",
+        MAX_DAILY_SPEND_USD: "",
+        MAX_MONTHLY_SPEND_USD: "",
+      },
       async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
       null,
       { anthropicClient, falClient },
@@ -291,15 +305,19 @@ describe("http api", () => {
         endpointId: "fal-ai/veo3.1",
       }),
     });
-    const body = await generated.json() as { error: { code: string; message: string; endpointId: string } };
-    expect(generated.status).toBe(409);
-    expect(body.error.code).toBe("price_unverified");
-    expect(body.error.endpointId).toBe("fal-ai/veo3.1");
-    expect(body.error.message).toContain("Fal prices are unset");
-    expect(body.error.message).toContain("No video was made");
-    expect(body.error.message).not.toContain("FAL_VIDEO_MODEL");
-    expect(falCalls).toBe(0);
+    const body = await generated.json() as { jobId: string; message: string; status: string };
+    expect(generated.status).toBe(202);
+    expect(body.status).toBe("queued");
+    expect(body.message).toContain("no clip was added");
+    expect(body.message).not.toContain("FAL_VIDEO_MODEL");
+    expect(falCalls).toEqual([{ endpointId: "fal-ai/veo3.1", input: { prompt: "a 10 second vertical video of a lighthouse at dusk" } }]);
     expect(modelCalls).toBe(0);
+    expect(listReservations(db)).toEqual([]);
+    const job = await (await fetch(`${base}/jobs/${body.jobId}`)).json() as { job: { reservationId: string | null; payload: Record<string, unknown> } };
+    expect(job.job.reservationId).toBeNull();
+    expect(job.job.payload).toMatchObject({ endpointId: "fal-ai/veo3.1" });
+    expect(JSON.stringify(job.job.payload)).not.toContain("estimate");
+    expect(job.job.payload).not.toHaveProperty("priceUsd");
     const unknown = await fetch(`${base}/generations`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -309,7 +327,7 @@ describe("http api", () => {
     expect(unknown.status).toBe(400);
     expect(rejected.error.code).toBe("unknown_model");
     expect(rejected.error.message).not.toContain("FAL_VIDEO_MODEL");
-    expect(falCalls).toBe(0);
+    expect(falCalls).toHaveLength(1);
     const asked = await fetch(`${base}/agent/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -330,6 +348,158 @@ describe("http api", () => {
     expect(view.output.project.media).toEqual([]);
     const locked = await fetch(`${base}/jobs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "media.probe", payload: {} }) });
     expect(locked.status).toBe(401);
+    await handle.close();
+    db.close();
+  });
+
+  it("reserves the tightest remaining budget before the fake Fal submit and refuses when a set cap has no room", async () => {
+    resetRateLimits();
+    const falCalls: string[] = [];
+    const falClient: FalQueueClient = {
+      async submit(endpointId) {
+        falCalls.push(endpointId);
+        return { request_id: `req-${falCalls.length}` };
+      },
+    };
+    const { handle, db, base } = await boot(
+      { FAL_KEY: "test-key", FAL_VIDEO_MODEL: "", DEFAULT_PROJECT_BUDGET_USD: "0.40", MAX_RUN_SPEND_USD: "0.25", MAX_DAILY_SPEND_USD: "1.00" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Budget" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const body = { projectId, prompt: "a 4 second video of a kite", endpointId: "bytedance/seedance-2.5/text-to-video" };
+    const first = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect(first.status).toBe(202);
+    const second = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect(second.status).toBe(202);
+    const third = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const denied = await third.json() as { error: { code: string; message: string } };
+    expect(third.status).toBe(409);
+    expect(denied.error.code).toBe("budget_exceeded");
+    expect(denied.error.message).toContain("project");
+    expect(denied.error.message).toContain("No video was made");
+    expect(falCalls).toEqual(["bytedance/seedance-2.5/text-to-video", "bytedance/seedance-2.5/text-to-video"]);
+    const held = listReservations(db).filter((row) => row.status === "reserved");
+    expect(held.map((row) => row.estimatedMicros).sort((left, right) => left - right)).toEqual([150_000, 250_000]);
+    expect(held[0]?.runId).toEqual(expect.any(String));
+    expect(held[1]?.runId).toEqual(expect.any(String));
+    expect(held[0]?.runId).not.toBe(held[1]?.runId);
+    expect(held.every((row) => row.providerId === "fal" && row.modelId === "bytedance/seedance-2.5/text-to-video")).toBe(true);
+    await handle.close();
+    db.close();
+  });
+
+  it("does not call Fal when a set budget is zero or the key is missing", async () => {
+    resetRateLimits();
+    let falCalls = 0;
+    const falClient: FalQueueClient = { async submit() { falCalls += 1; throw new Error("Fal was called"); } };
+    const zero = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "0" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${zero.base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Zero" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const blocked = await fetch(`${zero.base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId, prompt: "a 4 second video of a kite", endpointId: "fal-ai/veo3.1" }),
+    });
+    const body = await blocked.json() as { error: { code: string; message: string } };
+    expect(blocked.status).toBe(409);
+    expect(body.error.code).toBe("budget_exceeded");
+    expect(body.error.message).toContain("daily");
+    expect(falCalls).toBe(0);
+    expect(listReservations(zero.db)).toEqual([]);
+    await zero.handle.close();
+    zero.db.close();
+
+    resetRateLimits();
+    const missing = await boot(
+      { MAX_DAILY_SPEND_USD: "1.00" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const again = await fetch(`${missing.base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "No key" } }),
+    });
+    const otherId = (await again.json() as { output: { project: { id: string } } }).output.project.id;
+    const refused = await fetch(`${missing.base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: otherId, prompt: "a 4 second video of a kite", endpointId: "fal-ai/veo3.1" }),
+    });
+    const missingBody = await refused.json() as { error: { code: string; message: string } };
+    expect(refused.status).toBe(400);
+    expect(missingBody.error.code).toBe("not_configured");
+    expect(missingBody.error.message).toContain("FAL_KEY");
+    expect(falCalls).toBe(0);
+    expect(listReservations(missing.db)).toEqual([]);
+    await missing.handle.close();
+    missing.db.close();
+  });
+
+  it("releases the budget hold when the fake Fal client rejects the submit", async () => {
+    resetRateLimits();
+    const { handle, db, base, config } = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "1.00" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Retry" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const failed = await queueTextToVideo({
+      config,
+      db,
+      store: editorFor(db),
+      projectId,
+      expectedVersion: 1,
+      prompt: "a kite",
+      durationMs: 4_000,
+      aspectRatio: "16:9",
+      endpointId: "fal-ai/veo3.1",
+      now: fixedNow().toISOString(),
+      falClient: { async submit() { throw new Error("Fal rejected the submit"); } },
+    });
+    expect(failed.ok).toBe(false);
+    expect(listReservations(db).map((row) => row.status)).toEqual(["released"]);
+    let calls = 0;
+    const retried = await queueTextToVideo({
+      config,
+      db,
+      store: editorFor(db),
+      projectId,
+      expectedVersion: 1,
+      prompt: "a kite",
+      durationMs: 4_000,
+      aspectRatio: "16:9",
+      endpointId: "fal-ai/veo3.1",
+      now: fixedNow().toISOString(),
+      falClient: { async submit() { calls += 1; return { request_id: "req-retry" }; } },
+    });
+    expect(retried.ok).toBe(true);
+    expect(calls).toBe(1);
+    const held = listReservations(db).filter((row) => row.status === "reserved");
+    expect(held).toHaveLength(1);
+    expect(held[0]?.estimatedMicros).toBe(1_000_000);
     await handle.close();
     db.close();
   });

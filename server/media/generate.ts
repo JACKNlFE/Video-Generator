@@ -14,10 +14,8 @@ export type GenerationSubmit = {
   liveVerified: boolean;
 };
 
-export async function submitFalGeneration(config: AppConfig, request: GenerationRequest, submit?: (endpointId: string, input: { prompt: string }) => Promise<{ request_id: string }>): Promise<{ ok: true; submission: GenerationSubmit } | { ok: false; code: "not_configured" | "price_unverified"; message: string }> {
-  if (request.estimateMicros == null) {
-    return { ok: false, code: "price_unverified", message: "Fal prices are unset. Pass an explicit estimate before a generation is reserved." };
-  }
+export async function submitFalGeneration(config: AppConfig, request: GenerationRequest, submit?: (endpointId: string, input: { prompt: string }) => Promise<{ request_id: string }>): Promise<{ ok: true; submission: GenerationSubmit } | { ok: false; code: "not_configured"; message: string }> {
+  // A null estimate is an unset catalog price, not a reason to skip Fal. The caller reserves against configured budget caps before this runs. This does not invent a per-second price.
   if (!config.falKey) {
     return { ok: false, code: "not_configured", message: "FAL_KEY is not set. No generation was submitted." };
   }

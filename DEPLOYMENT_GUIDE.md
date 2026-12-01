@@ -84,7 +84,7 @@ Set these before the URL is something other people can use, and before any paid 
 
 Use a long random string for `APP_AUTH_TOKEN` and for `MEDIA_SIGNING_SECRET`. Amounts look like `10.00`. Empty means that limit is off. Set the budgets before you add a paid key.
 
-The editor page does not send `APP_AUTH_TOKEN`. Video generation, Ask, editor tools, and uploads are accepted without that header. Other `POST`, `PUT`, and `DELETE` routes still require `Authorization: Bearer` plus the token. `GET /health` stays open. Do not paste the token into the page. Choose Google Veo, Seedance, or Kling in Video generation. That choice is the endpoint id. An empty `FAL_VIDEO_MODEL` does not block it. No Fal price is stored, so generation refuses until an estimate exists.
+The editor page does not send `APP_AUTH_TOKEN`. Video generation, Ask, editor tools, and uploads are accepted without that header. Other `POST`, `PUT`, and `DELETE` routes still require `Authorization: Bearer` plus the token. `GET /health` stays open. Do not paste the token into the page. Choose Google Veo, Seedance, or Kling in Video generation. That choice is the endpoint id. An empty `FAL_VIDEO_MODEL` does not block it. No Fal price is stored. Generate still submits when `FAL_KEY` is set. The click reserves the remaining room under the smallest budget you set, and is refused when a set cap has no room left. An empty budget variable stays off.
 
 Optional keys, one at a time, from `.env.example`:
 
