@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AnthropicMessagesClient } from "./agent/loop";
 import { loadConfig } from "./config";
 import { startServer, type ServerHandle } from "./http";
-import { queueTextToVideo, type FalQueueClient } from "./media/text-to-video";
+import { queueTextToVideo, type FalQueueClient, type FalQueueSnapshot } from "./media/text-to-video";
 import { editorFor } from "./studio";
 import { resetRateLimits } from "./security";
 import { mediaWorkerSignature } from "./webhooks";
@@ -636,6 +636,174 @@ describe("http api", () => {
     expect(view.output.project.clips[0]?.sourceOutMs).toBe(10_000);
     expect(fetched.some((href) => href.includes("clip.mp4"))).toBe(true);
     expect(fetched.some((href) => href.includes("api.fal.ai") || href.includes("queue.fal.run"))).toBe(false);
+    await handle.close();
+    db.close();
+  });
+
+  it("polls the fake Fal queue, shows a reported percent, and places the clip when the video URL exists", async () => {
+    resetRateLimits();
+    const submits: Array<{ endpointId: string; webhookUrl: string | null }> = [];
+    const snapshots: FalQueueSnapshot[] = [
+      { state: "queued" },
+      { state: "processing" },
+      { state: "processing", percent: 35 },
+      { state: "processing", percent: 0.4 },
+      { state: "completed", media: { url: "https://media.test/clip.mp4" }, percent: 35 },
+    ];
+    let statusCalls = 0;
+    const falClient: FalQueueClient = {
+      async submit(endpointId, _input, options) {
+        submits.push({ endpointId, webhookUrl: options?.webhookUrl ?? null });
+        return { request_id: "req-progress" };
+      },
+      async status() {
+        const snapshot = snapshots[Math.min(statusCalls, snapshots.length - 1)] ?? { state: "queued" };
+        statusCalls += 1;
+        return snapshot;
+      },
+    };
+    const fetched: string[] = [];
+    const { handle, db, base } = await boot(
+      { FAL_KEY: "test-key", FAL_VIDEO_MODEL: "", WEBHOOK_BASE_URL: "https://studio.example", MAX_DAILY_SPEND_USD: "1.00", APP_AUTH_TOKEN: "owner-token" },
+      async (url) => {
+        const href = String(url);
+        fetched.push(href);
+        if (href === "https://media.test/clip.mp4") return new Response(Buffer.from("progress-mp4"), { status: 200, headers: { "content-type": "video/mp4" } });
+        throw new Error(`unexpected fetch ${href}`);
+      },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Progress" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const generated = await fetch(`${base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId, prompt: "a 10 second video of a lighthouse", endpointId: "fal-ai/veo3.1" }),
+    });
+    const queued = await generated.json() as { jobId: string; status: string; message: string };
+    expect(generated.status).toBe(202);
+    expect(queued.status).toBe("queued");
+    expect(queued.message).toContain("no clip was added");
+    expect(submits).toEqual([{ endpointId: "fal-ai/veo3.1", webhookUrl: "https://studio.example/webhooks/fal" }]);
+
+    const queuedPoll = await fetch(`${base}/generations/${queued.jobId}`);
+    const queuedBody = await queuedPoll.json() as { status: string; percent: number | null; message: string };
+    expect(queuedPoll.status).toBe(200);
+    expect(queuedBody.status).toBe("queued");
+    expect(queuedBody.percent).toBeNull();
+    expect(queuedBody.message).not.toMatch(/\d+%/);
+
+    const working = await fetch(`${base}/generations/${queued.jobId}`);
+    const workingBody = await working.json() as { status: string; percent: number | null; message: string };
+    expect(workingBody.status).toBe("processing");
+    expect(workingBody.percent).toBeNull();
+    expect(workingBody.message).toContain("processing");
+    expect(workingBody.message).not.toMatch(/\d+%/);
+
+    const reported = await fetch(`${base}/generations/${queued.jobId}`);
+    const reportedBody = await reported.json() as { status: string; percent: number | null; message: string };
+    expect(reportedBody.status).toBe("processing");
+    expect(reportedBody.percent).toBe(35);
+    expect(reportedBody.message).not.toContain("%");
+
+    const fraction = await fetch(`${base}/generations/${queued.jobId}`);
+    const fractionBody = await fraction.json() as { status: string; percent: number | null };
+    expect(fractionBody.status).toBe("processing");
+    expect(fractionBody.percent).toBeNull();
+    expect(JSON.stringify(fractionBody)).not.toContain("0.4");
+
+    const done = await fetch(`${base}/generations/${queued.jobId}`);
+    const doneBody = await done.json() as { status: string; percent: number | null; message: string; clipId: string | null };
+    expect(done.status).toBe(200);
+    expect(doneBody.status).toBe("completed");
+    expect(doneBody.percent).toBeNull();
+    expect(doneBody.message).toContain("timeline");
+    expect(doneBody.clipId).toEqual(expect.any(String));
+    expect(statusCalls).toBe(5);
+
+    const again = await fetch(`${base}/generations/${queued.jobId}`);
+    const againBody = await again.json() as { status: string; clipId: string | null };
+    expect(againBody.status).toBe("completed");
+    expect(againBody.clipId).toBe(doneBody.clipId);
+    expect(statusCalls).toBe(5);
+    expect(fetched).toEqual(["https://media.test/clip.mp4"]);
+
+    const inspected = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "inspectProject", input: { projectId } }),
+    });
+    const view = await inspected.json() as { output: { project: { clips: Array<{ id: string; sourceOutMs: number }> } } };
+    expect(view.output.project.clips).toHaveLength(1);
+    expect(view.output.project.clips[0]).toMatchObject({ id: doneBody.clipId, sourceOutMs: 10_000 });
+    const held = listReservations(db).filter((row) => row.status === "reserved");
+    expect(held).toHaveLength(1);
+    expect(held[0]?.estimatedMicros).toBe(1_000_000);
+    expect(held.every((row) => row.actualMicros == null)).toBe(true);
+    const job = await (await fetch(`${base}/jobs/${queued.jobId}`)).json() as { job: { payload: Record<string, unknown> } };
+    expect(job.job.payload).not.toHaveProperty("priceUsd");
+    expect(JSON.stringify(job.job.payload)).not.toContain("estimate");
+    await handle.close();
+    db.close();
+  });
+
+  it("marks the job failed from the fake Fal status and keeps the budget reservation", async () => {
+    resetRateLimits();
+    let statusCalls = 0;
+    const falClient: FalQueueClient = {
+      async submit() {
+        return { request_id: "req-fail" };
+      },
+      async status() {
+        statusCalls += 1;
+        return { state: "failed", error: "Fal rejected the video." };
+      },
+    };
+    const { handle, db, base } = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "1.00", APP_AUTH_TOKEN: "owner-token" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Fail" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const generated = await fetch(`${base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId, prompt: "a 4 second video of a kite", endpointId: "fal-ai/kling-video/v3/pro/text-to-video" }),
+    });
+    const queued = await generated.json() as { jobId: string };
+    const failed = await fetch(`${base}/generations/${queued.jobId}`);
+    const body = await failed.json() as { status: string; percent: number | null; message: string; clipId: string | null };
+    expect(failed.status).toBe(200);
+    expect(body.status).toBe("failed");
+    expect(body.percent).toBeNull();
+    expect(body.clipId).toBeNull();
+    expect(body.message).toContain("failed");
+    expect(body.message).toContain("No video was made");
+    expect(body.message).not.toMatch(/\d+%/);
+    expect(statusCalls).toBe(1);
+    const inspected = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "inspectProject", input: { projectId } }),
+    });
+    const view = await inspected.json() as { output: { project: { clips: unknown[] } } };
+    expect(view.output.project.clips).toEqual([]);
+    expect(listReservations(db).map((row) => row.status)).toEqual(["reserved"]);
+    const again = await fetch(`${base}/generations/${queued.jobId}`);
+    const againBody = await again.json() as { status: string };
+    expect(againBody.status).toBe("failed");
+    expect(statusCalls).toBe(1);
     await handle.close();
     db.close();
   });

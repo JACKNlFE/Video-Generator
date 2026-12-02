@@ -18,7 +18,7 @@ import {
   retryJob,
   updateProgress,
 } from "./persist.mjs";
-import { attachCompletedVideo, queueTextToVideo, readVideoRequest, type FalQueueClient } from "./media/text-to-video";
+import { attachCompletedVideo, falWebhookUrl, pollTextToVideo, queueTextToVideo, readVideoRequest, type FalQueueClient } from "./media/text-to-video";
 import { allowRequest, authorized, editorPageWrite } from "./security";
 import { editorFor, handleStudio, saveEditor } from "./studio";
 import { serveStatic } from "./static";
@@ -106,6 +106,11 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
   }
   if (method === "POST" && url.pathname === "/generations") {
     await postGeneration(platform, request, response, deps);
+    return;
+  }
+  const generationStatus = /^\/generations\/([^/]+)$/.exec(url.pathname);
+  if (method === "GET" && generationStatus?.[1]) {
+    await getGeneration(platform, response, decodeURIComponent(generationStatus[1]), deps);
     return;
   }
   if (url.pathname.startsWith("/editor") || url.pathname === "/media/upload" || url.pathname === "/agent/turns") {
@@ -265,6 +270,22 @@ async function postGeneration(platform: Platform, request: IncomingMessage, resp
   send(response, 202, result.output);
 }
 
+async function getGeneration(platform: Platform, response: ServerResponse, jobId: string, deps: { now: () => Date; fetchImpl: typeof fetch; falClient: FalQueueClient | null }) {
+  const store = editorFor(platform.db);
+  const result = await pollTextToVideo({
+    config: platform.config,
+    db: platform.db,
+    store,
+    jobId,
+    now: deps.now().toISOString(),
+    falClient: deps.falClient,
+    fetchImpl: deps.fetchImpl,
+  });
+  if (!result.ok) return send(response, 404, { error: { code: result.code, message: result.message } });
+  if (result.placed) saveEditor(platform.db, store);
+  send(response, 200, result.poll);
+}
+
 async function createReservation(platform: Platform, request: IncomingMessage, response: ServerResponse, deps: { now: () => Date }) {
   const parsed = reserveBody.safeParse(await readJson(request));
   if (!parsed.success) return send(response, 400, { error: { code: "validation", message: "Invalid reservation.", details: parsed.error.issues } });
@@ -386,7 +407,7 @@ function webhookUrls(platform: Platform): { fal: string | null; assemblyai: stri
   if (!base) return { fal: null, assemblyai: null, mediaWorker: null };
   const root = base.endsWith("/") ? base : `${base}/`;
   return {
-    fal: new URL("webhooks/fal", root).toString(),
+    fal: falWebhookUrl(base),
     assemblyai: new URL("webhooks/assemblyai", root).toString(),
     mediaWorker: new URL("webhooks/media-worker", root).toString(),
   };
