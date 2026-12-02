@@ -1,12 +1,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { percentFromFalStatus, reportedPercent } from "../../src/editor/generationProgress";
 import { executeTool } from "../../src/editor/registry";
 import { aspectRatios, MAX_MS, type Project } from "../../src/editor/schema";
 import { edit, fail, type EditorStore, type ToolError, type ToolResult } from "../../src/editor/store";
 import type { AppConfig } from "../config";
 import { limitsFrom } from "../cost";
-import { applyWebhook, budgetRoom, createJob, releaseReservation, reserve, type JobRecord, type PersistDatabase } from "../persist.mjs";
+import { applyWebhook, budgetRoom, createJob, getJob, releaseReservation, reserve, type JobRecord, type PersistDatabase } from "../persist.mjs";
 import { findTextToVideo } from "../providers/fal-catalog";
 import { MEDIA_EXTENSIONS } from "./ffmpeg";
 import { submitFalGeneration } from "./generate";
@@ -31,10 +32,40 @@ const FRAMES: Record<AspectRatio, { width: number; height: number }> = {
 
 export type FalMedia = { bytes: Buffer; extension?: string } | { url: string };
 
+export type FalQueueSnapshot = {
+  state: "queued" | "processing" | "completed" | "failed";
+  /** 0–100 only when Fal's queue status included a percent. Omit when it did not. */
+  percent?: number;
+  media?: FalMedia;
+  error?: string;
+};
+
 /** Tests pass a fake. The live client is used only when no fake is injected. */
 export type FalQueueClient = {
-  submit(endpointId: string, input: { prompt: string }): Promise<{ request_id: string; media?: FalMedia }>;
+  submit(endpointId: string, input: { prompt: string }, options?: { webhookUrl?: string }): Promise<{ request_id: string; media?: FalMedia }>;
+  status?(endpointId: string, requestId: string): Promise<FalQueueSnapshot>;
 };
+
+export type GenerationPoll = {
+  projectId: string | null;
+  version: number | null;
+  jobId: string;
+  status: string;
+  message: string;
+  percent: number | null;
+  clipId: string | null;
+};
+
+/** Public Fal callback URL. Null when WEBHOOK_BASE_URL is unset. */
+export function falWebhookUrl(webhookBaseUrl: string | null): string | null {
+  if (!webhookBaseUrl) return null;
+  try {
+    const root = webhookBaseUrl.endsWith("/") ? webhookBaseUrl : `${webhookBaseUrl}/`;
+    return new URL("webhooks/fal", root).toString();
+  } catch {
+    return null;
+  }
+}
 
 export function asksForNewVideo(text: string): boolean {
   return /\b(make|create|generate)\b/i.test(text) && /\bvideo\b/i.test(text);
@@ -106,11 +137,28 @@ export function locateProviderMedia(result: unknown): FalMedia | null {
 
 export function falQueueClient(apiKey: string): FalQueueClient {
   return {
-    async submit(endpointId, input) {
+    async submit(endpointId, input, options) {
       const { fal } = await import("@fal-ai/client");
       fal.config({ credentials: apiKey });
-      const submitted = await fal.queue.submit(endpointId, { input });
+      const submitted = await fal.queue.submit(endpointId, {
+        input,
+        ...(options?.webhookUrl ? { webhookUrl: options.webhookUrl } : {}),
+      });
       return { request_id: submitted.request_id };
+    },
+    async status(endpointId, requestId) {
+      const { fal } = await import("@fal-ai/client");
+      fal.config({ credentials: apiKey });
+      const update = await fal.queue.status(endpointId, { requestId });
+      const percent = percentFromFalStatus(update);
+      const withPercent = percent == null ? {} : { percent };
+      if (update.status === "IN_QUEUE") return { state: "queued", ...withPercent };
+      if (update.status === "IN_PROGRESS") return { state: "processing", ...withPercent };
+      const error = readFalError(update);
+      if (error) return { state: "failed", error };
+      const result = await fal.queue.result(endpointId, { requestId });
+      const media = locateProviderMedia(result.data) ?? locateProviderMedia(result);
+      return media ? { state: "completed", media, ...withPercent } : { state: "completed", ...withPercent };
     },
   };
 }
@@ -184,7 +232,8 @@ export async function queueTextToVideo(input: {
       estimateMicros: selected.priceUsd,
     }, async (id, body) => {
       const client = input.falClient ?? falQueueClient(input.config.falKey ?? "");
-      const result = await client.submit(id, body);
+      const webhookUrl = falWebhookUrl(input.config.webhookBaseUrl);
+      const result = await client.submit(id, body, webhookUrl ? { webhookUrl } : undefined);
       submitted = result;
       return { request_id: result.request_id };
     });
@@ -262,6 +311,99 @@ export async function queueTextToVideo(input: {
   return okResult(input.projectId, placed.version, created.job.id, status, jobStateMessage(status, true), placed.clipId);
 }
 
+const generationPolls = new Map<string, Promise<{ ok: true; placed: boolean; poll: GenerationPoll } | { ok: false; code: string; message: string }>>();
+
+export function pollTextToVideo(input: {
+  config: AppConfig;
+  db: PersistDatabase;
+  store: EditorStore;
+  jobId: string;
+  now: string;
+  falClient?: FalQueueClient | null;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; placed: boolean; poll: GenerationPoll } | { ok: false; code: string; message: string }> {
+  const current = generationPolls.get(input.jobId);
+  if (current) return current;
+  const run = pollTextToVideoOnce(input).finally(() => {
+    if (generationPolls.get(input.jobId) === run) generationPolls.delete(input.jobId);
+  });
+  generationPolls.set(input.jobId, run);
+  return run;
+}
+
+async function pollTextToVideoOnce(input: {
+  config: AppConfig;
+  db: PersistDatabase;
+  store: EditorStore;
+  jobId: string;
+  now: string;
+  falClient?: FalQueueClient | null;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; placed: boolean; poll: GenerationPoll } | { ok: false; code: string; message: string }> {
+  const job = getJob(input.db, input.jobId);
+  if (!job || job.kind !== "video.generate") return { ok: false, code: "not_found", message: "Generation not found." };
+  const fetchImpl = input.fetchImpl ?? fetch;
+  if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+    const placed = job.status === "completed" ? await attachCompletedVideo({ store: input.store, config: input.config, job, fetchImpl }) : false;
+    return { ok: true, placed, poll: pollView(input.store, getJob(input.db, job.id) ?? job, null) };
+  }
+
+  const target = videoJobTarget(job);
+  const client = input.falClient ?? (input.config.falKey ? falQueueClient(input.config.falKey) : null);
+  if (!target || !client?.status) return { ok: true, placed: false, poll: pollView(input.store, job, null) };
+
+  let snapshot: FalQueueSnapshot;
+  try {
+    snapshot = await client.status(target.endpointId, target.requestId);
+  } catch {
+    return { ok: true, placed: false, poll: pollView(input.store, job, null) };
+  }
+
+  const percent = reportedPercent(snapshot.percent);
+  if (snapshot.state === "failed") {
+    applyWebhook(input.db, {
+      provider: "fal",
+      deliveryId: `poll:${target.requestId}:failed`,
+      providerRequestId: target.requestId,
+      now: input.now,
+      outcome: "failed",
+      error: { code: "provider_failed", message: snapshot.error?.trim() || "Fal reported an error.", retryable: true },
+    });
+    return { ok: true, placed: false, poll: pollView(input.store, getJob(input.db, job.id) ?? job, null) };
+  }
+
+  if (snapshot.state === "processing" && (job.status === "queued" || job.status === "pending")) {
+    applyWebhook(input.db, {
+      provider: "fal",
+      deliveryId: `poll:${target.requestId}:processing`,
+      providerRequestId: target.requestId,
+      now: input.now,
+      outcome: "processing",
+    });
+  }
+
+  const mediaUrl = snapshot.media && "url" in snapshot.media ? snapshot.media.url : null;
+  if (snapshot.state !== "completed" || !mediaUrl) {
+    return { ok: true, placed: false, poll: pollView(input.store, getJob(input.db, job.id) ?? job, percent) };
+  }
+
+  const loaded = await loadMedia({ url: mediaUrl }, fetchImpl);
+  if (!loaded) return { ok: true, placed: false, poll: pollView(input.store, getJob(input.db, job.id) ?? job, percent) };
+
+  const completed = applyWebhook(input.db, {
+    provider: "fal",
+    deliveryId: `poll:${target.requestId}`,
+    providerRequestId: target.requestId,
+    now: input.now,
+    outcome: "completed",
+    result: { video: { url: mediaUrl } },
+  });
+  const latest = getJob(input.db, job.id) ?? (completed.ok ? completed.job : null) ?? job;
+  if (latest.status !== "completed") return { ok: true, placed: false, poll: pollView(input.store, latest, percent) };
+  const placed = placeLoadedClip(input.store, input.config.mediaRoot, latest, loaded);
+  return { ok: true, placed, poll: pollView(input.store, latest, null) };
+}
+
 export async function attachCompletedVideo(input: {
   store: EditorStore;
   config: AppConfig;
@@ -277,7 +419,45 @@ export async function attachCompletedVideo(input: {
   if (generation?.fileName) return false;
   const loaded = await loadMedia(locateProviderMedia(input.job.result) ?? undefined, input.fetchImpl);
   if (!loaded) return false;
-  const placed = placeClip(input.store, input.config.mediaRoot, {
+  return placeLoadedClip(input.store, input.config.mediaRoot, input.job, loaded);
+}
+
+function pollView(store: EditorStore, job: JobRecord, percent: number | null): GenerationPoll {
+  const located = locateClip(store, job);
+  const terminal = job.status === "completed" || job.status === "failed" || job.status === "cancelled";
+  return {
+    projectId: located.projectId,
+    version: located.version,
+    jobId: job.id,
+    status: job.status,
+    message: jobStateMessage(job.status, located.placed),
+    percent: terminal ? null : reportedPercent(percent),
+    clipId: located.clipId,
+  };
+}
+
+function locateClip(store: EditorStore, job: JobRecord): { placed: boolean; clipId: string | null; version: number | null; projectId: string | null } {
+  const payload = videoPayload(job);
+  const projectId = payload?.projectId ?? job.projectId;
+  if (!payload) return { placed: false, clipId: null, version: null, projectId };
+  const session = store.sessions.get(payload.projectId);
+  if (!session) return { placed: false, clipId: null, version: null, projectId: payload.projectId };
+  const generation = payload.generationId ? (session.project.generations ?? []).find((item) => item.id === payload.generationId) : undefined;
+  const fileName = generation?.fileName;
+  if (!fileName) return { placed: false, clipId: null, version: session.project.version, projectId: payload.projectId };
+  const media = session.project.media.find((item) => item.fileName === fileName);
+  const clip = media ? session.project.clips.find((item) => item.mediaId === media.id) : undefined;
+  return { placed: Boolean(clip), clipId: clip?.id ?? null, version: session.project.version, projectId: payload.projectId };
+}
+
+function placeLoadedClip(store: EditorStore, mediaRoot: string, job: JobRecord, loaded: { bytes: Buffer; extension: string }): boolean {
+  const payload = videoPayload(job);
+  if (!payload) return false;
+  const session = store.sessions.get(payload.projectId);
+  if (!session) return false;
+  const generation = payload.generationId ? (session.project.generations ?? []).find((item) => item.id === payload.generationId) : undefined;
+  if (generation?.fileName) return false;
+  const placed = placeClip(store, mediaRoot, {
     projectId: payload.projectId,
     version: session.project.version,
     generationId: payload.generationId,
@@ -286,6 +466,19 @@ export async function attachCompletedVideo(input: {
     extension: loaded.extension,
   });
   return placed.ok;
+}
+
+function videoJobTarget(job: JobRecord): { endpointId: string; requestId: string } | null {
+  if (!job.providerRequestId || !job.payload || typeof job.payload !== "object") return null;
+  const endpointId = (job.payload as { endpointId?: unknown }).endpointId;
+  if (typeof endpointId !== "string" || !endpointId) return null;
+  return { endpointId, requestId: job.providerRequestId };
+}
+
+function readFalError(status: unknown): string | null {
+  if (!status || typeof status !== "object") return null;
+  const error = (status as { error?: unknown }).error;
+  return typeof error === "string" && error.trim() ? error.trim() : null;
 }
 
 function okResult(projectId: string, version: number, jobId: string, status: string, message: string, clipId: string | null): ToolResult {

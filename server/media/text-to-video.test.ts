@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { TEXT_TO_VIDEO_MODELS } from "../../src/editor/videoModels";
 import { textToVideoChoices } from "../providers/fal-catalog";
-import { asksForNewVideo, aspectFromRequest, assistantReply, durationMsFromRequest, locateProviderMedia, USE_GENERATION_MESSAGE } from "./text-to-video";
+import { asksForNewVideo, aspectFromRequest, assistantReply, durationMsFromRequest, falWebhookUrl, locateProviderMedia, USE_GENERATION_MESSAGE } from "./text-to-video";
 
 describe("text-to-video request", () => {
   it("reads a plain-language vertical request and offers only the catalog text-to-video models", () => {
@@ -29,10 +29,16 @@ describe("text-to-video request", () => {
     expect(manual).toBeGreaterThan(generate);
     expect(ask).toBeGreaterThan(manual);
     expect(app).toContain('"/api/generations"');
+    expect(app).toContain("/api/generations/");
+    expect(app).toContain('data-testid="generation-progress"');
     expect(app).toContain("endpointId: generationModel");
     expect(app).not.toContain("FAL_KEY");
     expect(app).not.toContain("APP_AUTH_TOKEN");
     expect(app).not.toContain("estimateMicros");
+    expect(app).not.toMatch(/percent:\s*\d+/);
+    expect(falWebhookUrl(null)).toBeNull();
+    expect(falWebhookUrl("https://studio.example")).toBe("https://studio.example/webhooks/fal");
+    expect(falWebhookUrl("https://studio.example/")).toBe("https://studio.example/webhooks/fal");
     const reply = assistantReply({
       userText: request,
       modelText: "Upload a video first, then ask.",

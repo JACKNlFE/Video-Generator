@@ -1,10 +1,27 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { assistantNoteFrom } from "./editor/assistantNote";
+import { generationProgressCopy, generationProgressText, reportedPercent } from "./editor/generationProgress";
 import { browserEditor, ensureProject, rememberProject } from "./editor/browserEditor";
 import { executeTool } from "./editor/registry";
 import type { ProjectView, TimelineView } from "./editor/schema";
 import type { ToolError, ToolResult } from "./editor/store";
 import { TEXT_TO_VIDEO_MODELS } from "./editor/videoModels";
+
+function GenerationProgress({ status, percent }: { status: string; percent: number | null }) {
+  const copy = generationProgressCopy({ status, percent });
+  if (!copy) return null;
+  const text = generationProgressText(copy);
+  return (
+    <div className="generation-progress" data-testid="generation-progress" role="status" aria-live="polite">
+      <p data-testid="generation-progress-label">{text}</p>
+      {copy.percent == null ? (
+        <progress data-testid="generation-progress-bar" aria-label={copy.label} />
+      ) : (
+        <progress data-testid="generation-progress-bar" max={100} value={copy.percent} aria-label={text} />
+      )}
+    </div>
+  );
+}
 
 function formatError(error: ToolError): string {
   const issues = error.details?.issues;
@@ -65,6 +82,8 @@ export function App() {
   const [generationPrompt, setGenerationPrompt] = useState("");
   const [generationModel, setGenerationModel] = useState<string>(TEXT_TO_VIDEO_MODELS[0].endpointId);
   const [generationNote, setGenerationNote] = useState<string | null>(null);
+  const [generationProgress, setGenerationProgress] = useState<{ status: string; percent: number | null } | null>(null);
+  const generationWatch = useRef(0);
 
   async function postTool(name: string, input: unknown): Promise<ToolResult> {
     const response = await fetch("/api/editor/tools", {
@@ -118,6 +137,12 @@ export function App() {
     }
     return result.output;
   }
+
+  useEffect(() => {
+    return () => {
+      generationWatch.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -220,9 +245,35 @@ export function App() {
     }
   }
 
+  async function followGeneration(projectId: string, jobId: string, token: number) {
+    const deadline = Date.now() + 12 * 60_000;
+    while (generationWatch.current === token && Date.now() < deadline) {
+      let body: { message?: string; status?: string; percent?: number | null; clipId?: string | null } | null = null;
+      try {
+        const response = await fetch(`/api/generations/${encodeURIComponent(jobId)}`);
+        if (response.ok) body = await response.json() as { message?: string; status?: string; percent?: number | null; clipId?: string | null };
+      } catch {
+        body = null;
+      }
+      if (generationWatch.current !== token) return;
+      if (body) {
+        if (body.message) setGenerationNote(body.message);
+        const status = body.status ?? "queued";
+        if (status === "completed" || status === "failed" || status === "cancelled") {
+          setGenerationProgress(null);
+          if (apiMode) await refresh(projectId, body.clipId ?? null);
+          return;
+        }
+        setGenerationProgress({ status, percent: reportedPercent(body.percent) });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+  }
+
   async function onGenerate(event: FormEvent) {
     event.preventDefault();
     if (!project) return;
+    const token = ++generationWatch.current;
     setGenerationNote(null);
     try {
       const response = await fetch("/api/generations", {
@@ -234,14 +285,25 @@ export function App() {
           endpointId: generationModel,
         }),
       });
-      const body = await response.json() as { error?: { message?: string }; message?: string };
+      const body = await response.json() as { error?: { message?: string }; message?: string; jobId?: string; status?: string; clipId?: string | null };
+      if (generationWatch.current !== token) return;
       if (!response.ok) {
+        setGenerationProgress(null);
         setGenerationNote(body.error?.message ?? "Generation did not start.");
         return;
       }
       setGenerationNote(body.message ?? "Generation started.");
-      if (apiMode) await refresh(project.id);
+      const status = body.status ?? "queued";
+      if (body.jobId && status !== "completed" && status !== "failed" && status !== "cancelled") {
+        setGenerationProgress({ status, percent: null });
+        void followGeneration(project.id, body.jobId, token);
+        return;
+      }
+      setGenerationProgress(null);
+      if (apiMode) await refresh(project.id, body.clipId ?? null);
     } catch {
+      if (generationWatch.current !== token) return;
+      setGenerationProgress(null);
       setGenerationNote("The API is not running. Video generation needs the server.");
     }
   }
@@ -315,6 +377,9 @@ export function App() {
           </label>
           <button type="submit" data-testid="generate-video" disabled={!project}>Generate</button>
         </form>
+        {generationProgress && generationProgressCopy(generationProgress) ? (
+          <GenerationProgress status={generationProgress.status} percent={generationProgress.percent} />
+        ) : null}
         {generationNote ? <p className="hint" data-testid="generation-note">{generationNote}</p> : null}
       </section>
 
