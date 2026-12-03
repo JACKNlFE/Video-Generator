@@ -36,6 +36,43 @@ input, select, textarea {
 
 textarea { min-height: 88px; resize: vertical; }
 
+.export-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: 16px 0;
+  padding: 12px;
+  background: #1a1e26;
+  border: 1px solid #2f6fed;
+  border-radius: 10px;
+}
+.export-bar h2 { font-size: 15px; margin: 0; }
+.export-bar .hint { margin: 2px 0 0; }
+button.primary {
+  background: #2f6fed;
+  border-color: #1f5ad4;
+  color: #fff;
+  font-weight: 600;
+  padding: 8px 18px;
+}
+button.primary:hover { background: #3d7af5; }
+.export-status { display: flex; flex-direction: column; gap: 6px; min-width: 220px; flex: 1; }
+.export-status p { margin: 0; font-variant-numeric: tabular-nums; }
+.export-status progress { width: 100%; height: 10px; }
+.export-download {
+  align-self: flex-start;
+  color: #fff;
+  background: #1f7a45;
+  border-radius: 6px;
+  padding: 8px 14px;
+  text-decoration: none;
+  font-weight: 600;
+}
+
 .generation { margin: 16px 0; }
 .generation .form { max-width: 640px; }
 .generation-progress { max-width: 640px; margin-top: 10px; }

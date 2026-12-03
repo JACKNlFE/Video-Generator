@@ -20,6 +20,7 @@ import {
 } from "./persist.mjs";
 import { attachCompletedVideo, falWebhookUrl, pollTextToVideo, queueTextToVideo, readVideoRequest, type FalQueueClient } from "./media/text-to-video";
 import { allowRequest, authorized, editorPageWrite } from "./security";
+import { handleExportRequest } from "./exports";
 import { editorFor, handleStudio, saveEditor } from "./studio";
 import { serveStatic } from "./static";
 import { loadFalJwks, verifyFalSignature, verifyMediaWorkerSignature, verifySharedSecret, type FalJwk } from "./webhooks";
@@ -112,6 +113,21 @@ async function route(platform: Platform, request: IncomingMessage, response: Ser
   if (method === "GET" && generationStatus?.[1]) {
     await getGeneration(platform, response, decodeURIComponent(generationStatus[1]), deps);
     return;
+  }
+  if (url.pathname === "/editor/exports" || url.pathname.startsWith("/editor/exports/")) {
+    const handled = await handleExportRequest({
+      method,
+      pathname: url.pathname,
+      mediaRoot: platform.config.mediaRoot,
+      loadProject(projectId) {
+        const session = editorFor(platform.db).sessions.get(projectId);
+        return session ? structuredClone(session.project) : null;
+      },
+      response,
+      send,
+      readJson: () => readJson(request),
+    });
+    if (handled) return;
   }
   if (url.pathname.startsWith("/editor") || url.pathname === "/media/upload" || url.pathname === "/agent/turns") {
     const body = await readBody(request, url.pathname === "/media/upload" ? 100_000_000 : 1_000_000);

@@ -11,6 +11,7 @@ describe("owner security helpers", () => {
     expect(editorPageWrite("/agent/turns")).toBe(true);
     expect(editorPageWrite("/editor/tools")).toBe(true);
     expect(editorPageWrite("/media/upload")).toBe(true);
+    expect(editorPageWrite("/editor/exports")).toBe(true);
     expect(editorPageWrite("/jobs")).toBe(false);
     resetRateLimits();
     expect(allowRequest("client", 0, 2, 1000)).toBe(true);

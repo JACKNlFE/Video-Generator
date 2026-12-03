@@ -12,6 +12,26 @@ export function runProcess(command: string, args: string[]): Promise<{ code: num
   });
 }
 
+/** Stream stdout while FFmpeg runs. Stderr is kept only as a short tail for failures. */
+export function runProcessStreaming(
+  command: string,
+  args: string[],
+  handlers: { onStdout?: (chunk: string) => void } = {},
+): Promise<{ code: number; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => handlers.onStdout?.(chunk));
+    child.stderr.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-12_000);
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code: code ?? 1, stderr }));
+  });
+}
+
 export async function probeDurationMs(file: string): Promise<number> {
   const result = await runProcess("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "json", file]);
   if (result.code !== 0) throw new Error("ffprobe failed.");
