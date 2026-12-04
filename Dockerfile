@@ -1,5 +1,6 @@
 # One Railway service. Node 22 runs the API and the built editor.
-# FFmpeg is installed for probe, analysis, and preview files.
+# FFmpeg is installed for probe, analysis, preview, and timeline export.
+# DejaVu is installed so burned-in text has a font.
 # Do not copy a database or uploads into this image. Those live on a volume.
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
@@ -10,7 +11,7 @@ RUN npm run build
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
-  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./

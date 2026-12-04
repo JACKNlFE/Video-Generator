@@ -2,7 +2,7 @@
 
 The browser editor and the API share one project document shape, defined in `src/editor/schema.ts`. Phase 1 commands still go through `executeTool`. Newer caption, effect, transform, subtitle, analysis, and render commands use that same function and the same undo stack.
 
-When `npm run server` is running, Vite proxies `/api` to `127.0.0.1:8787` and the page creates its project there. If the API is down, the page keeps a tab-local copy and says so. There is no second timeline format. The editor page does not send `APP_AUTH_TOKEN`. Video generation (`/generations`), Ask (`/agent/turns`), editor tools, and uploads are accepted without that header. Other changes still require the bearer token when `APP_AUTH_TOKEN` is set. GET health stays open. Media file names can be signed with `MEDIA_SIGNING_SECRET`; unsigned download is not turned on.
+When `npm run server` is running, Vite proxies `/api` to `127.0.0.1:8787` and the page creates its project there. If the API is down, the page keeps a tab-local copy and says so. There is no second timeline format. The editor page does not send `APP_AUTH_TOKEN`. Video generation (`/generations`), Ask (`/agent/turns`), editor tools, uploads, and timeline export (`/editor/exports`) are accepted without that header. Other changes still require the bearer token when `APP_AUTH_TOKEN` is set. GET health stays open. A finished export is an MP4 on `MEDIA_ROOT`, downloaded from `GET /editor/exports/:id/file` without the owner token. Other media files are not listed for unsigned download. Media file names can still be signed with `MEDIA_SIGNING_SECRET`.
 
 ## Processes
 

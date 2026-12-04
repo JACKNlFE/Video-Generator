@@ -30,7 +30,7 @@ The app is not production-ready. Status words mean:
 | 15. Background jobs | partial | Jobs, idempotency, cancel, retry, and webhook checks exist. ffmpeg preview is a separate call, not the HTTP create. Trigger.dev does not run tasks. |
 | 16. Budgets | partial | Project, run, daily, and monthly reservations are enforced when set. Iteration stop is tested. Approval thresholds and footage caps are not a full product flow. |
 | 17. Security | partial | Keys stay server-side. Optional owner token, rate limit, and signed-name helper are tested. There is no multi-user login. |
-| 18. Preview and export | partial | ffmpeg can write a preview mp4 with burned subtitles in a test. A full timeline of user media is not a verified export. |
+| 18. Preview and export | implemented-and-verified | The Export button renders the timeline with FFmpeg to an MP4 on `MEDIA_ROOT`. A test covers clips, trim, speed, audio, burned-in text, and a 1080x1920 download. Live Fal was not called. |
 | 19. Tests | partial | Unit tests, typecheck, and Vite build. No browser click-through of every new panel. |
 | 20. Phases | partial | Phase 0, Phase 1, Stage 1, and steps A–C are in stacked branches. Live acceptance is not done. |
 | 21. End-to-end story | implemented-not-live | Module tests cover edits, mock assistant, captions from a fixture, lyric alignment, beats, and a preview file. They do not use live providers. |

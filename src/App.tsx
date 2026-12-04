@@ -40,6 +40,22 @@ function formatClock(ms: number): string {
   return `${minutes}:${String(seconds).padStart(2, "0")}.${String(remain).padStart(3, "0")}`;
 }
 
+type ExportView = {
+  exportId: string;
+  status: "queued" | "preparing" | "rendering" | "completed" | "failed";
+  percent: number | null;
+  message: string;
+  downloadPath: string | null;
+};
+
+function exportLabel(job: ExportView): string {
+  if (job.status === "completed") return "Ready to download.";
+  if (job.status === "failed") return job.message;
+  if (job.status === "rendering") return job.percent == null ? "Rendering" : `Rendering ${job.percent}%`;
+  if (job.status === "preparing") return "Preparing";
+  return "Queued";
+}
+
 function idFrom(output: unknown, fallback: string | null): string | null {
   if (!output || typeof output !== "object") return fallback;
   if ("projectId" in output && typeof output.projectId === "string") return output.projectId;
@@ -83,7 +99,9 @@ export function App() {
   const [generationModel, setGenerationModel] = useState<string>(TEXT_TO_VIDEO_MODELS[0].endpointId);
   const [generationNote, setGenerationNote] = useState<string | null>(null);
   const [generationProgress, setGenerationProgress] = useState<{ status: string; percent: number | null } | null>(null);
+  const [exportJob, setExportJob] = useState<ExportView | null>(null);
   const generationWatch = useRef(0);
+  const exportWatch = useRef(0);
 
   async function postTool(name: string, input: unknown): Promise<ToolResult> {
     const response = await fetch("/api/editor/tools", {
@@ -141,6 +159,7 @@ export function App() {
   useEffect(() => {
     return () => {
       generationWatch.current += 1;
+      exportWatch.current += 1;
     };
   }, []);
 
@@ -195,6 +214,7 @@ export function App() {
 
   async function onNewProject(event: FormEvent) {
     event.preventDefault();
+    setExportJob(null);
     const output = await run("createProject", { name: projectName.trim() || "Untitled" }, "Created a project.", null);
     if (output && typeof output === "object" && "project" in output) {
       const id = idFrom(output, null);
@@ -270,6 +290,56 @@ export function App() {
     }
   }
 
+  async function followExport(exportId: string, token: number) {
+    const deadline = Date.now() + 15 * 60_000;
+    while (exportWatch.current === token && Date.now() < deadline) {
+      let body: ExportView | null = null;
+      try {
+        const response = await fetch(`/api/editor/exports/${encodeURIComponent(exportId)}`);
+        if (response.ok) body = await response.json() as ExportView;
+      } catch {
+        body = null;
+      }
+      if (exportWatch.current !== token) return;
+      if (body) {
+        const next = { ...body, percent: reportedPercent(body.percent) };
+        setExportJob(next);
+        if (next.status === "completed" || next.status === "failed") return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+  }
+
+  async function onExport() {
+    if (!project) return;
+    const token = ++exportWatch.current;
+    setExportJob({ exportId: "", status: "queued", percent: null, message: "Queued", downloadPath: null });
+    try {
+      const response = await fetch("/api/editor/exports", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId: project.id }),
+      });
+      const body = await response.json() as ExportView & { error?: { message?: string } };
+      if (exportWatch.current !== token) return;
+      if (!response.ok) {
+        setExportJob({ exportId: "", status: "failed", percent: null, message: body.error?.message ?? "Export did not start.", downloadPath: null });
+        return;
+      }
+      setExportJob({
+        exportId: body.exportId,
+        status: body.status,
+        percent: reportedPercent(body.percent),
+        message: body.message,
+        downloadPath: body.downloadPath,
+      });
+      if (body.status !== "completed" && body.status !== "failed") void followExport(body.exportId, token);
+    } catch {
+      if (exportWatch.current !== token) return;
+      setExportJob({ exportId: "", status: "failed", percent: null, message: "Export needs the server.", downloadPath: null });
+    }
+  }
+
   async function onGenerate(event: FormEvent) {
     event.preventDefault();
     if (!project) return;
@@ -309,6 +379,8 @@ export function App() {
   }
 
   const span = Math.max(timeline?.durationMs ?? 0, 10_000);
+  const exportBusy = exportJob != null && exportJob.status !== "completed" && exportJob.status !== "failed";
+  const exportText = exportJob ? exportLabel(exportJob) : null;
 
   return (
     <div className="app">
@@ -347,6 +419,37 @@ export function App() {
 
       {error ? <p className="banner error" role="alert" data-testid="error">{error}</p> : null}
       {status ? <p className="banner status" role="status" data-testid="status">{status}</p> : null}
+
+      <section className="export-bar" data-testid="export-bar" aria-labelledby="export-heading">
+        <div>
+          <h2 id="export-heading">Export</h2>
+          <p className="hint">Saves an MP4 of this timeline, including clips, audio, and text.</p>
+        </div>
+        <button
+          type="button"
+          className="primary"
+          data-testid="export-video"
+          disabled={!project || (timeline?.durationMs ?? 0) <= 0 || exportBusy}
+          onClick={() => void onExport()}
+        >
+          Export
+        </button>
+        {exportJob && exportText ? (
+          <div className="export-status" data-testid="export-status" role="status" aria-live="polite">
+            <p data-testid="export-status-label">{exportText}</p>
+            {exportJob.status === "completed" && exportJob.downloadPath ? (
+              <a className="export-download" data-testid="export-download" href={exportJob.downloadPath} download>Download MP4</a>
+            ) : null}
+            {exportJob.status !== "completed" && exportJob.status !== "failed" ? (
+              exportJob.status === "rendering" && exportJob.percent != null ? (
+                <progress data-testid="export-progress" max={100} value={exportJob.percent} aria-label={exportText} />
+              ) : (
+                <progress data-testid="export-progress" aria-label={exportText} />
+              )
+            ) : null}
+          </div>
+        ) : null}
+      </section>
 
       <section className="panel generation" data-testid="video-generation" aria-labelledby="video-generation-heading">
         <h2 id="video-generation-heading">Video generation</h2>

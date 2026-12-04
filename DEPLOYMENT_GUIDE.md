@@ -15,7 +15,7 @@ Vite's dev server proxies `/api` to that API. `npm run dev` stays on `127.0.0.1`
 
 Railway runs one process. That process serves the built editor in `dist/` and the API on the same URL. The browser calls `/api/...` on that URL. Webhooks stay at `/webhooks/...`. There is no second service and no separate static host.
 
-The image is the root `Dockerfile`. It installs Node 22 and FFmpeg (`ffmpeg` and `ffprobe`). Demucs and Librosa are not installed.
+The image is the root `Dockerfile`. It installs Node 22, FFmpeg (`ffmpeg` and `ffprobe`), and DejaVu Sans so exported text can be burned in. Demucs and Librosa are not installed. Export does not need a new variable: the MP4 is written under `MEDIA_ROOT`.
 
 Start command, in the Dockerfile and in `railway.toml`:
 
@@ -101,7 +101,7 @@ Optional keys, one at a time, from `.env.example`:
 
 `GET /health?verify=1` contacts a provider when its key is set. That check was not run against live paid APIs in this repository. Confirm the provider's current billing before you open it. `GET /providers` prints webhook URLs to paste into Fal and AssemblyAI when `WEBHOOK_BASE_URL` is the public origin.
 
-FFmpeg on this service can probe, analyze, and write preview files when those functions run. `POST /jobs` only stores the job. Do not schedule Demucs or Librosa here.
+FFmpeg on this service can probe, analyze, write preview files, and export the timeline to an MP4 on `MEDIA_ROOT`. `POST /jobs` only stores the job. Do not schedule Demucs or Librosa here.
 
 ## What not to claim
 
