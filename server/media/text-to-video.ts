@@ -8,9 +8,9 @@ import { edit, fail, type EditorStore, type ToolError, type ToolResult } from ".
 import type { AppConfig } from "../config";
 import { limitsFrom } from "../cost";
 import { applyWebhook, budgetRoom, createJob, getJob, releaseReservation, reserve, type JobRecord, type PersistDatabase } from "../persist.mjs";
-import { findTextToVideo } from "../providers/fal-catalog";
+import { findTextToVideo, supportsGenerateAudio, veoSilentHoldMicros } from "../providers/fal-catalog";
 import { MEDIA_EXTENSIONS } from "./ffmpeg";
-import { submitFalGeneration } from "./generate";
+import { submitFalGeneration, type FalGenerationInput } from "./generate";
 
 export const QUEUE_TEXT_TO_VIDEO = "queueTextToVideo";
 
@@ -42,7 +42,7 @@ export type FalQueueSnapshot = {
 
 /** Tests pass a fake. The live client is used only when no fake is injected. */
 export type FalQueueClient = {
-  submit(endpointId: string, input: { prompt: string }, options?: { webhookUrl?: string }): Promise<{ request_id: string; media?: FalMedia }>;
+  submit(endpointId: string, input: FalGenerationInput, options?: { webhookUrl?: string }): Promise<{ request_id: string; media?: FalMedia }>;
   status?(endpointId: string, requestId: string): Promise<FalQueueSnapshot>;
 };
 
@@ -168,7 +168,7 @@ function releaseHold(db: PersistDatabase, reservationId: string | null, now: str
   releaseReservation(db, reservationId, now);
 }
 
-function reserveGeneration(db: PersistDatabase, config: AppConfig, projectId: string, endpointId: string, now: string): { ok: true; reservationId: string | null } | { ok: false; code: string; message: string; scope?: string } {
+function reserveGeneration(db: PersistDatabase, config: AppConfig, projectId: string, endpointId: string, now: string, holdMicros: number | null): { ok: true; reservationId: string | null } | { ok: false; code: string; message: string; scope?: string } {
   const limits = limitsFrom(config);
   const runId = limits.runMicros != null ? crypto.randomUUID() : null;
   const room = budgetRoom(db, { limits, now, projectId, runId });
@@ -178,8 +178,10 @@ function reserveGeneration(db: PersistDatabase, config: AppConfig, projectId: st
     const scope = room.scope ?? "budget";
     return { ok: false, code: "budget_exceeded", message: `The ${scope} spending limit would be exceeded.`, scope };
   }
+  // A null hold still reserves the whole remaining room. A silent Veo hold is the audio-off rate.
+  const estimatedMicros = holdMicros ?? room.roomMicros;
   const reserved = reserve(db, {
-    estimatedMicros: room.roomMicros,
+    estimatedMicros,
     limits,
     now,
     projectId,
@@ -206,6 +208,8 @@ export async function queueTextToVideo(input: {
   durationMs: number;
   aspectRatio: AspectRatio;
   endpointId: string;
+  /** Omitted keeps Fal's audio default. False asks Veo for a silent clip. */
+  generateAudio?: boolean;
   /** Catalog prices are null. The page does not send a price. Tests may still pass one; it is not used as a per-second rate. */
   estimateMicros?: number | null;
   now: string;
@@ -215,12 +219,17 @@ export async function queueTextToVideo(input: {
   const selected = findTextToVideo(input.endpointId);
   if (!selected) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", CHOOSE_MODEL_MESSAGE, { reason: "unknown_model" });
   const endpointId = selected.endpointId;
+  if (input.generateAudio !== undefined && !supportsGenerateAudio(endpointId)) {
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "Only Google Veo can turn audio on or off. No video was made.", { reason: "unsupported_audio" });
+  }
   if (!input.config.falKey) {
     return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "FAL_KEY is not set. No generation was submitted. No video was made.", { reason: "not_configured" });
   }
-  const held = reserveGeneration(input.db, input.config, input.projectId, endpointId, input.now);
+  const silent = input.generateAudio === false;
+  const held = reserveGeneration(input.db, input.config, input.projectId, endpointId, input.now, silent ? veoSilentHoldMicros() : null);
   if (!held.ok) {
-    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", `${held.message} No video was made.`, { reason: held.code, scope: held.scope });
+    const pricing = silent && held.code === "budget_exceeded" ? " Silent Veo is counted at $0.20 per second for 8 seconds." : "";
+    return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", `${held.message}${pricing} No video was made.`, { reason: held.code, scope: held.scope });
   }
   let submitted: { request_id: string; media?: FalMedia } | undefined;
   let gated: Awaited<ReturnType<typeof submitFalGeneration>>;
@@ -230,6 +239,7 @@ export async function queueTextToVideo(input: {
       prompt: input.prompt,
       projectId: input.projectId,
       estimateMicros: selected.priceUsd,
+      generateAudio: input.generateAudio,
     }, async (id, body) => {
       const client = input.falClient ?? falQueueClient(input.config.falKey ?? "");
       const webhookUrl = falWebhookUrl(input.config.webhookBaseUrl);
@@ -279,6 +289,7 @@ export async function queueTextToVideo(input: {
       aspectRatio: input.aspectRatio,
       endpointId,
       generationId,
+      ...(input.generateAudio === undefined ? {} : { generateAudio: input.generateAudio }),
     },
   });
   if (!created.ok) return fail(QUEUE_TEXT_TO_VIDEO, "INVALID_EDIT", "The text-to-video job was not stored. No video was made.");

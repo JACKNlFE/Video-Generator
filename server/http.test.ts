@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AnthropicMessagesClient } from "./agent/loop";
 import { loadConfig } from "./config";
 import { startServer, type ServerHandle } from "./http";
+import { runProcess } from "./media/ffmpeg";
 import { queueTextToVideo, type FalQueueClient, type FalQueueSnapshot } from "./media/text-to-video";
 import { editorFor } from "./studio";
 import { resetRateLimits } from "./security";
@@ -867,5 +868,225 @@ describe("http api", () => {
     expect(view.output.project.clips[0]?.effects?.[0]?.type).toBe("glow");
     await handle.close();
     db.close();
+  });
+
+  it("keeps an omitted generateAudio request on the full remaining budget hold", async () => {
+    resetRateLimits();
+    const falCalls: Array<{ endpointId: string; input: { prompt: string; generate_audio?: boolean } }> = [];
+    const falClient: FalQueueClient = {
+      async submit(endpointId, input) {
+        falCalls.push({ endpointId, input });
+        return { request_id: `req-audio-${falCalls.length}` };
+      },
+    };
+    const { handle, db, base } = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "3.20" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Audio on" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const body = { projectId, prompt: "a 8 second video of a kite", endpointId: "fal-ai/veo3.1" };
+    const first = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect(first.status).toBe(202);
+    const second = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect(second.status).toBe(409);
+    expect(falCalls).toEqual([{ endpointId: "fal-ai/veo3.1", input: { prompt: "a 8 second video of a kite" } }]);
+    expect(falCalls[0]?.input).not.toHaveProperty("generate_audio");
+    expect(listReservations(db).map((row) => row.estimatedMicros)).toEqual([3_200_000]);
+    await handle.close();
+    db.close();
+
+    resetRateLimits();
+    const explicitCalls: Array<{ prompt: string; generate_audio?: boolean }> = [];
+    const explicitServer = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "3.20" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      {
+        falClient: {
+          async submit(_endpointId, input) {
+            explicitCalls.push(input);
+            return { request_id: "req-explicit" };
+          },
+        },
+      },
+    );
+    const explicitProject = await fetch(`${explicitServer.base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Audio explicit" } }),
+    });
+    const explicitId = (await explicitProject.json() as { output: { project: { id: string } } }).output.project.id;
+    const explicit = await fetch(`${explicitServer.base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: explicitId, prompt: "a 8 second video of a kite", endpointId: "fal-ai/veo3.1", generateAudio: true }),
+    });
+    expect(explicit.status).toBe(202);
+    expect(explicitCalls).toEqual([{ prompt: "a 8 second video of a kite", generate_audio: true }]);
+    expect(listReservations(explicitServer.db).map((row) => row.estimatedMicros)).toEqual([3_200_000]);
+    await explicitServer.handle.close();
+    explicitServer.db.close();
+  });
+
+  it("submits silent Veo with generate_audio false and lets two clips fit under one audio hold", async () => {
+    resetRateLimits();
+    const dir = mkdtempSync(join(tmpdir(), "vg-silent-"));
+    dirs.push(dir);
+    const silentPath = join(dir, "silent.mp4");
+    const encoded = await runProcess("ffmpeg", ["-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.2", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", silentPath]);
+    expect(encoded.code).toBe(0);
+    const silentBytes = readFileSync(silentPath);
+    const falCalls: Array<{ endpointId: string; input: { prompt: string; generate_audio?: boolean } }> = [];
+    const falClient: FalQueueClient = {
+      async submit(endpointId, input) {
+        falCalls.push({ endpointId, input });
+        return { request_id: `req-silent-${falCalls.length}`, media: { bytes: silentBytes, extension: "mp4" } };
+      },
+    };
+    const { handle, db, base, config } = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "3.20" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient },
+    );
+    const created = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Silent" } }),
+    });
+    const projectId = (await created.json() as { output: { project: { id: string } } }).output.project.id;
+    const body = { projectId, prompt: "a 8 second video of a kite", endpointId: "fal-ai/veo3.1", generateAudio: false };
+    const first = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const firstBody = await first.json() as { status: string; jobId: string };
+    expect(first.status).toBe(202);
+    expect(firstBody.status).toBe("completed");
+    const second = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect(second.status).toBe(202);
+    const third = await fetch(`${base}/generations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const denied = await third.json() as { error: { code: string; message: string } };
+    expect(third.status).toBe(409);
+    expect(denied.error.code).toBe("budget_exceeded");
+    expect(denied.error.message).toContain("daily");
+    expect(denied.error.message).toContain("$0.20");
+    expect(denied.error.message).toContain("No video was made");
+    expect(falCalls.map((call) => call.input)).toEqual([
+      { prompt: "a 8 second video of a kite", generate_audio: false },
+      { prompt: "a 8 second video of a kite", generate_audio: false },
+    ]);
+    const held = listReservations(db).filter((row) => row.status === "reserved");
+    expect(held.map((row) => row.estimatedMicros)).toEqual([1_600_000, 1_600_000]);
+    const job = await (await fetch(`${base}/jobs/${firstBody.jobId}`)).json() as { job: { payload: Record<string, unknown> } };
+    expect(job.job.payload).toMatchObject({ endpointId: "fal-ai/veo3.1", generateAudio: false });
+    expect(job.job.payload).not.toHaveProperty("priceUsd");
+    expect(JSON.stringify(job.job.payload)).not.toContain("estimate");
+    const inspected = await fetch(`${base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "inspectProject", input: { projectId } }),
+    });
+    const view = await inspected.json() as { output: { project: { media: Array<{ fileName?: string }> } } };
+    const fileName = view.output.project.media[0]?.fileName;
+    expect(fileName).toMatch(/\.mp4$/);
+    const stored = join(config.mediaRoot, fileName ?? "");
+    const probed = await runProcess("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "json", stored]);
+    expect(probed.code).toBe(0);
+    const info = JSON.parse(probed.stdout.toString("utf8")) as { streams?: Array<{ codec_type?: string }> };
+    expect(info.streams?.some((stream) => stream.codec_type === "video")).toBe(true);
+    expect(info.streams?.some((stream) => stream.codec_type === "audio")).toBe(false);
+
+    const kling = await fetch(`${base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId, prompt: "a 8 second video of a kite", endpointId: "fal-ai/kling-video/v3/pro/text-to-video", generateAudio: false }),
+    });
+    const klingBody = await kling.json() as { error: { code: string; message: string } };
+    expect(kling.status).toBe(400);
+    expect(klingBody.error.code).toBe("unsupported_audio");
+    expect(klingBody.error.message).toContain("Google Veo");
+    const snake = await fetch(`${base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId, prompt: "a 8 second video of a kite", endpointId: "fal-ai/veo3.1", generate_audio: false }),
+    });
+    const snakeBody = await snake.json() as { error: { code: string } };
+    expect(snake.status).toBe(400);
+    expect(snakeBody.error.code).toBe("validation");
+    expect(falCalls).toHaveLength(2);
+    await handle.close();
+    db.close();
+
+    resetRateLimits();
+    let blockedCalls = 0;
+    const tight = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "1.00" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      { falClient: { async submit() { blockedCalls += 1; return { request_id: "req-tight" }; } } },
+    );
+    const again = await fetch(`${tight.base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Tight" } }),
+    });
+    const tightId = (await again.json() as { output: { project: { id: string } } }).output.project.id;
+    const blocked = await fetch(`${tight.base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: tightId, prompt: "a 4 second video of a kite", endpointId: "fal-ai/veo3.1", generateAudio: false }),
+    });
+    const blockedBody = await blocked.json() as { error: { code: string; message: string } };
+    expect(blocked.status).toBe(409);
+    expect(blockedBody.error.code).toBe("budget_exceeded");
+    expect(blockedBody.error.message).toContain("$0.20");
+    expect(blockedCalls).toBe(0);
+    expect(listReservations(tight.db)).toEqual([]);
+    const open = await fetch(`${tight.base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: tightId, prompt: "a 4 second video of a kite", endpointId: "fal-ai/veo3.1" }),
+    });
+    expect(open.status).toBe(202);
+    expect(blockedCalls).toBe(1);
+    await tight.handle.close();
+    tight.db.close();
+
+    resetRateLimits();
+    const openCalls: Array<{ generate_audio?: boolean }> = [];
+    const uncapped = await boot(
+      { FAL_KEY: "test-key", MAX_DAILY_SPEND_USD: "" },
+      async (url) => { throw new Error(`unexpected fetch ${String(url)}`); },
+      null,
+      {
+        falClient: {
+          async submit(_endpointId, input) {
+            openCalls.push(input);
+            return { request_id: "req-open" };
+          },
+        },
+      },
+    );
+    const uncappedProject = await fetch(`${uncapped.base}/editor/tools`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "createProject", input: { name: "Uncapped" } }),
+    });
+    const uncappedId = (await uncappedProject.json() as { output: { project: { id: string } } }).output.project.id;
+    const uncappedResponse = await fetch(`${uncapped.base}/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: uncappedId, prompt: "a 10 second video of a kite", endpointId: "fal-ai/veo3.1", generateAudio: false }),
+    });
+    expect(uncappedResponse.status).toBe(202);
+    expect(openCalls).toEqual([{ prompt: "a 10 second video of a kite", generate_audio: false }]);
+    expect(listReservations(uncapped.db)).toEqual([]);
+    await uncapped.handle.close();
+    uncapped.db.close();
   });
 });

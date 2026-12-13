@@ -5,7 +5,7 @@ import { loadConfig } from "../config";
 import { parsePlan } from "../plans";
 import { FAL_MODELS, routeModels, selectFalModel } from "../providers/fal-catalog";
 import { inspectProjectQuality, revisionAllowed } from "../quality";
-import { submitFalGeneration } from "./generate";
+import { falGenerationInput, submitFalGeneration } from "./generate";
 
 describe("generation catalog", () => {
   it("omits Runway and prices, and refuses video while a music track is in use", () => {
@@ -30,6 +30,22 @@ describe("generation catalog", () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.code).toBe("not_configured");
+    expect(falGenerationInput("a kite")).toEqual({ prompt: "a kite" });
+    expect(falGenerationInput("a kite", false)).toEqual({ prompt: "a kite", generate_audio: false });
+    expect(falGenerationInput("a kite", true)).toEqual({ prompt: "a kite", generate_audio: true });
+    const sent: Array<{ endpointId: string; input: { prompt: string; generate_audio?: boolean } }> = [];
+    const silent = await submitFalGeneration(loadConfig({ FAL_KEY: "test-key" }), {
+      endpointId: "fal-ai/veo3.1",
+      prompt: "a kite",
+      projectId: crypto.randomUUID(),
+      estimateMicros: null,
+      generateAudio: false,
+    }, async (endpointId, input) => {
+      sent.push({ endpointId, input });
+      return { request_id: "req-silent" };
+    });
+    expect(silent.ok).toBe(true);
+    expect(sent).toEqual([{ endpointId: "fal-ai/veo3.1", input: { prompt: "a kite", generate_audio: false } }]);
     const editor = createEditor();
     const created = executeTool(editor, "createProject", { name: "Gen" });
     if (!created.ok) throw new Error("project");
