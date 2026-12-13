@@ -7,6 +7,8 @@ export type FalModelRecord = {
   priceUsd: null;
   priceVerified: false;
   note: string;
+  /** Fal accepts generate_audio on this endpoint. Absent means the request cannot set it. */
+  generateAudio?: true;
 };
 
 /** Endpoint ids copied from fal docs on November 25, 2026. Prices are intentionally unset. Runway had no endpoint id on the pages checked, so it is omitted. */
@@ -19,7 +21,8 @@ export const FAL_MODELS: FalModelRecord[] = [
     source: "https://fal.ai/docs/model-api-reference/video-generation-api/veo3.1",
     priceUsd: null,
     priceVerified: false,
-    note: "Docs list a text prompt and aspect ratio. A silent-audio parameter was not copied because it was not on that page.",
+    generateAudio: true,
+    note: "generate_audio defaults to true. Set it false for a silent video. Checked 2026-12-13. Catalog price stays unset. Automatic model selection still skips video when a music track is already in use.",
   },
   {
     endpointId: "fal-ai/kling-video/v3/pro/text-to-video",
@@ -110,6 +113,27 @@ export function textToVideoChoices(): Array<{ label: string; endpointId: string;
 
 export function findTextToVideo(endpointId: string): { label: string; endpointId: string; priceUsd: null } | null {
   return textToVideoChoices().find((choice) => choice.endpointId === endpointId) ?? null;
+}
+
+export function supportsGenerateAudio(endpointId: string): boolean {
+  return FAL_MODELS.some((model) => model.endpointId === endpointId && model.generateAudio === true);
+}
+
+/**
+ * Budget hold for one silent fal-ai/veo3.1 clip.
+ *
+ * Fal charges $0.20/s without audio and $0.40/s with audio at 720p or 1080p
+ * (https://fal.ai/models/fal-ai/veo3.1, checked 2026-12-13). This app does not
+ * send resolution, so the default is 720p. The same API defaults duration to 8s,
+ * which is also the longest duration that endpoint accepts, and this app does not
+ * send duration. The hold is therefore 8 * $0.20. A prompt that names another
+ * length does not change it. Catalog priceUsd stays null. Requests that omit
+ * generateAudio still reserve the remaining room under the tightest cap.
+ */
+export const VEO_SILENT_HOLD_MICROS = 8 * 200_000;
+
+export function veoSilentHoldMicros(): number {
+  return VEO_SILENT_HOLD_MICROS;
 }
 
 export type GenerationMode = "budget" | "balanced" | "premium";

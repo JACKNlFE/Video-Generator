@@ -5,7 +5,7 @@ import { browserEditor, ensureProject, rememberProject } from "./editor/browserE
 import { executeTool } from "./editor/registry";
 import type { ProjectView, TimelineView } from "./editor/schema";
 import type { ToolError, ToolResult } from "./editor/store";
-import { TEXT_TO_VIDEO_MODELS } from "./editor/videoModels";
+import { modelSupportsGenerateAudio, TEXT_TO_VIDEO_MODELS } from "./editor/videoModels";
 
 function GenerationProgress({ status, percent }: { status: string; percent: number | null }) {
   const copy = generationProgressCopy({ status, percent });
@@ -97,6 +97,7 @@ export function App() {
   const [providerLines, setProviderLines] = useState<string[]>([]);
   const [generationPrompt, setGenerationPrompt] = useState("");
   const [generationModel, setGenerationModel] = useState<string>(TEXT_TO_VIDEO_MODELS[0].endpointId);
+  const [generateAudio, setGenerateAudio] = useState(true);
   const [generationNote, setGenerationNote] = useState<string | null>(null);
   const [generationProgress, setGenerationProgress] = useState<{ status: string; percent: number | null } | null>(null);
   const [exportJob, setExportJob] = useState<ExportView | null>(null);
@@ -353,6 +354,7 @@ export function App() {
           projectId: project.id,
           prompt: generationPrompt.trim(),
           endpointId: generationModel,
+          ...(modelSupportsGenerateAudio(generationModel) && !generateAudio ? { generateAudio: false } : {}),
         }),
       });
       const body = await response.json() as { error?: { message?: string }; message?: string; jobId?: string; status?: string; clipId?: string | null };
@@ -478,6 +480,18 @@ export function App() {
               ))}
             </select>
           </label>
+          {modelSupportsGenerateAudio(generationModel) ? (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={generateAudio}
+                onChange={(event) => setGenerateAudio(event.target.checked)}
+                data-testid="generate-audio"
+              />
+              Generate audio
+            </label>
+          ) : null}
+          {modelSupportsGenerateAudio(generationModel) ? <p className="hint" data-testid="generate-audio-hint">Uncheck for a silent clip at $0.20 per second.</p> : null}
           <button type="submit" data-testid="generate-video" disabled={!project}>Generate</button>
         </form>
         {generationProgress && generationProgressCopy(generationProgress) ? (

@@ -51,6 +51,7 @@ const generationBody = z.object({
   projectId: z.string().min(1).max(200),
   prompt: z.string().trim().min(1).max(2000),
   endpointId: z.string().min(1).max(160),
+  generateAudio: z.boolean().optional(),
 }).strict();
 
 const reconcileBody = z.object({ actualUsd: z.string().regex(/^\d+(?:\.\d{1,6})?$/) }).strict();
@@ -275,6 +276,7 @@ async function postGeneration(platform: Platform, request: IncomingMessage, resp
     falClient: deps.falClient,
     fetchImpl: deps.fetchImpl,
     endpointId: parsed.data.endpointId,
+    generateAudio: parsed.data.generateAudio,
     ...video,
   });
   if (!result.ok) {
